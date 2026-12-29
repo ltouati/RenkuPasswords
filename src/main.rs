@@ -7,10 +7,10 @@ use gpui::{AppContext, Application, Bounds, TitlebarOptions, WindowBounds, Windo
 use gpui_renku::RenkuPlatform;
 use renku_kit::HaikuTheme;
 use renku_passwords::cli::{is_cli_subcommand, print_help, run_cli};
-use renku_passwords::ui::PasswordsView;
+use renku_passwords::ui::{PasswordsLaunchConfig, PasswordsView};
 use renku_passwords_core::i18n::Catalog;
 use renku_passwords_core::model::APP_SIGNATURE;
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -34,6 +34,8 @@ fn main() -> ExitCode {
     let mut force_dark: Option<bool> = None;
     let mut locale_override: Option<String> = None;
     let mut vault_path: Option<PathBuf> = None;
+    let mut settings_dir: Option<PathBuf> = None;
+    let mut e2e_actions_path: Option<PathBuf> = None;
     let mut demo_mode = false;
     let mut start_locked = false;
     let mut headless_frames: Option<u32> = None;
@@ -63,6 +65,32 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 vault_path = Some(PathBuf::from(v));
+                i += 1;
+            }
+            "--settings-dir" => {
+                let Some(v) = raw_args.get(i + 1) else {
+                    eprintln!("[ERROR] missing value for --settings-dir");
+                    return ExitCode::FAILURE;
+                };
+                let p = PathBuf::from(v);
+                if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+                    eprintln!("[ERROR] --settings-dir must be an absolute path without '..'");
+                    return ExitCode::FAILURE;
+                }
+                settings_dir = Some(p);
+                i += 1;
+            }
+            "--e2e-actions" => {
+                let Some(v) = raw_args.get(i + 1) else {
+                    eprintln!("[ERROR] missing value for --e2e-actions");
+                    return ExitCode::FAILURE;
+                };
+                let p = PathBuf::from(v);
+                if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+                    eprintln!("[ERROR] --e2e-actions must be an absolute path without '..'");
+                    return ExitCode::FAILURE;
+                }
+                e2e_actions_path = Some(p);
                 i += 1;
             }
             "--headless-frames" => {
@@ -141,19 +169,16 @@ fn main() -> ExitCode {
             ..Default::default()
         };
 
+        let launch_cfg = PasswordsLaunchConfig {
+            vault_path,
+            settings_dir,
+            e2e_actions_path,
+            demo_mode,
+            start_locked,
+        };
         cx.open_window(options, move |window, cx| {
             window.set_rem_size(px(16.0 * ui_scale));
-            cx.new(|cx| {
-                PasswordsView::new(
-                    theme,
-                    catalog,
-                    vault_path,
-                    demo_mode,
-                    start_locked,
-                    window,
-                    cx,
-                )
-            })
+            cx.new(|cx| PasswordsView::new(theme, catalog, launch_cfg, window, cx))
         })
         .detach();
     });

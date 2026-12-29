@@ -81,6 +81,16 @@ jobs:
           python3 scripts/embed-rdef.py --self-test
           test -f packaging/PackageInfo.in
           test -f packaging/RenkuPasswords.rdef
+          test -f tests/fixtures/keepassxc_interop.kdbx
+          python3 - << 'PY'
+          import base64, pathlib, re
+          fixture = pathlib.Path("tests/fixtures/keepassxc_interop.kdbx").read_bytes()
+          e2e = pathlib.Path("tests/e2e/run-e2e.sh").read_text(encoding="utf-8")
+          m = re.search(r"KEEPASSXC_FIXTURE_B64' > \"\$INTEROP_VAULT\"\n(.*?)\nKEEPASSXC_FIXTURE_B64", e2e, re.S)
+          assert m, "embedded KeePassXC fixture missing in run-e2e.sh"
+          assert base64.b64decode(m.group(1)) == fixture, "embedded KeePassXC fixture out of sync with tests/fixtures/keepassxc_interop.kdbx"
+          print(f"[OK] KeePassXC KDBX 4 fixture parity verified ({len(fixture)} bytes)")
+          PY
           python3 - << 'PY'
           import pathlib, re
           catalogs = sorted(pathlib.Path("data/catalogs").glob("*.catkeys"))

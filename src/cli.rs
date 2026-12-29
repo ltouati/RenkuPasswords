@@ -40,6 +40,7 @@ pub fn print_help() {
     println!();
     println!("GUI Options:");
     println!("  --vault <path.kdbx>       Open a specific KDBX 4 vault file");
+    println!("  --settings-dir <DIR>      Use an isolated settings/lock-state directory");
     println!("  --demo                    Launch with showcase sample entries (read-only)");
     println!("  --locked                  Start on the unlock screen");
     println!("  --dark / --light          Force Dark or Light theme");

@@ -27,6 +27,7 @@ use renku_kit::{
     HaikuTheme, MenuItem, drain_evicted_aa_images, renku_menu_bar_backdrop,
     renku_menu_bar_interactive, renku_popup_menu_items,
 };
+use renku_passwords_core::fs_util::{atomic_write_file, read_regular_text_bounded};
 use renku_passwords_core::generator::{
     PassphraseOptions, PasswordOptions, StrengthLevel, evaluate_passphrase_strength,
     evaluate_strength, generate_passphrase, generate_password,
@@ -195,20 +196,35 @@ impl Drop for PasswordsView {
     }
 }
 
+/// Launch configuration passed from `main` into [`PasswordsView::new`].
+#[derive(Debug, Clone, Default)]
+pub struct PasswordsLaunchConfig {
+    pub vault_path: Option<PathBuf>,
+    pub settings_dir: Option<PathBuf>,
+    pub e2e_actions_path: Option<PathBuf>,
+    pub demo_mode: bool,
+    pub start_locked: bool,
+}
+
 impl PasswordsView {
     pub fn new(
         theme: HaikuTheme,
         catalog: Catalog,
-        vault_path: Option<PathBuf>,
-        demo_mode: bool,
-        start_locked: bool,
+        config: PasswordsLaunchConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let PasswordsLaunchConfig {
+            vault_path,
+            settings_dir,
+            e2e_actions_path,
+            demo_mode,
+            start_locked,
+        } = config;
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let state_dir = default_state_dir();
+        let state_dir = settings_dir.unwrap_or_else(default_state_dir);
         let settings = PasswordSettings::load_from_dir(&state_dir);
         let resolved_path = vault_path.unwrap_or_else(default_vault_path);
         let vault_exists_cached = resolved_path.exists() || demo_mode;
@@ -291,7 +307,204 @@ impl PasswordsView {
         })
         .detach();
 
+        // Strictly opt-in deterministic E2E action runner (only when --e2e-actions is passed).
+        if let Some(script_path) = e2e_actions_path
+            && let Ok(script_text) = read_regular_text_bounded(&script_path, 16 * 1024)
+        {
+            let steps = parse_e2e_actions(&script_text);
+            cx.spawn(async move |this, cx| {
+                for step in steps {
+                    match step {
+                        E2eAction::SleepMs(ms) => {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(ms))
+                                .await;
+                        }
+                        E2eAction::WaitLocked(timeout_ms) => {
+                            let mut waited = 0u64;
+                            while waited < timeout_ms {
+                                let is_locked = this
+                                    .update(cx, |v, _cx| !v.unlocked)
+                                    .unwrap_or(true);
+                                if is_locked {
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(100))
+                                    .await;
+                                waited += 100;
+                            }
+                        }
+                        other => {
+                            if this
+                                .update(cx, |v, cx| v.run_e2e_action(other, cx))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .detach();
+        }
+
         view
+    }
+
+    fn run_e2e_action(&mut self, action: E2eAction, cx: &mut Context<Self>) {
+        match action {
+            E2eAction::SleepMs(_) | E2eAction::WaitLocked(_) => {}
+            E2eAction::TypeText(txt) => {
+                self.insert_into_active_field(&txt);
+                if self.active_field == ActiveField::Search {
+                    self.ensure_valid_selection();
+                }
+                cx.notify();
+            }
+            E2eAction::ClearField => {
+                match self.active_field {
+                    ActiveField::MasterPassword => self.master_input.clear(),
+                    ActiveField::Search => self.search_query.clear(),
+                    ActiveField::EditTitle => self.draft.title.clear(),
+                    ActiveField::EditUser => self.draft.username.clear(),
+                    ActiveField::EditPassword => self.draft.password.clear(),
+                    ActiveField::EditUrl => self.draft.url.clear(),
+                    ActiveField::EditTotp => self.draft.totp_uri.clear(),
+                    ActiveField::EditApiToken => self.draft.api_token.clear(),
+                    ActiveField::EditNotes => self.draft.notes.clear(),
+                    ActiveField::None => {}
+                }
+                cx.notify();
+            }
+            E2eAction::TypeEnv(var) => {
+                if let Ok(val) = std::env::var(&var) {
+                    let secret = Zeroizing::new(val);
+                    self.insert_into_active_field(&secret);
+                    cx.notify();
+                }
+            }
+            E2eAction::Key(name) => {
+                self.handle_named_key(&name, false, cx);
+            }
+            E2eAction::Cmd(cmd) => {
+                self.dispatch_cmd(cmd, cx);
+            }
+            E2eAction::Marker(path) => {
+                let p = PathBuf::from(&path);
+                let allowed = path.starts_with("/tmp/")
+                    || path.starts_with("/boot/system/cache/tmp/");
+                if allowed
+                    && !p
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    let modal_name = match &self.modal {
+                        ActiveModal::None => "none",
+                        ActiveModal::Generator => "generator",
+                        ActiveModal::Audit => "audit",
+                        ActiveModal::EditItem { .. } => "edit_item",
+                    };
+                    let entries = self.vault.as_ref().map_or(0, Vault::active_count);
+                    let content = format!(
+                        "unlocked={} entries={} modal={} err={}\n",
+                        self.unlocked,
+                        entries,
+                        modal_name,
+                        self.unlock_error.is_some()
+                    );
+                    let _ = atomic_write_file(&p, content.as_bytes(), 0o600, true);
+                }
+            }
+        }
+    }
+
+    fn handle_named_key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) {
+        self.touch_activity();
+        let in_modal = self.modal != ActiveModal::None;
+        match key {
+            "escape" => {
+                if self.menu_state.open_menu.is_some() {
+                    self.menu_state.close();
+                } else if self.context_menu.is_some() {
+                    self.context_menu = None;
+                } else if in_modal {
+                    self.close_modal();
+                } else if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.ensure_valid_selection();
+                }
+                cx.notify();
+            }
+            "tab" if matches!(self.modal, ActiveModal::EditItem { .. }) => {
+                const EDIT_FIELDS: [ActiveField; 7] = [
+                    ActiveField::EditTitle,
+                    ActiveField::EditUser,
+                    ActiveField::EditPassword,
+                    ActiveField::EditUrl,
+                    ActiveField::EditTotp,
+                    ActiveField::EditApiToken,
+                    ActiveField::EditNotes,
+                ];
+                let cur = EDIT_FIELDS
+                    .iter()
+                    .position(|&f| f == self.active_field)
+                    .unwrap_or(0);
+                let next = if shift {
+                    (cur + EDIT_FIELDS.len() - 1) % EDIT_FIELDS.len()
+                } else {
+                    (cur + 1) % EDIT_FIELDS.len()
+                };
+                self.active_field = EDIT_FIELDS[next];
+                cx.notify();
+            }
+            "enter" | "return" => match self.active_field {
+                ActiveField::MasterPassword => self.unlock_vault(cx),
+                ActiveField::EditTitle
+                | ActiveField::EditUser
+                | ActiveField::EditPassword
+                | ActiveField::EditUrl
+                | ActiveField::EditTotp
+                | ActiveField::EditApiToken => self.commit_edit_draft(cx),
+                ActiveField::EditNotes => {
+                    self.insert_into_active_field("\n");
+                    cx.notify();
+                }
+                _ => {}
+            },
+            "backspace" => {
+                self.backspace_active_field();
+                if self.active_field == ActiveField::Search {
+                    self.ensure_valid_selection();
+                }
+                cx.notify();
+            }
+            "up" | "down" if self.active_field == ActiveField::None && self.unlocked && !in_modal => {
+                let ids: Vec<String> = self
+                    .filtered_entries()
+                    .into_iter()
+                    .map(VaultEntry::id_hex)
+                    .collect();
+                if !ids.is_empty() {
+                    let cur_idx = self
+                        .selected_entry_id
+                        .as_deref()
+                        .and_then(|id| ids.iter().position(|x| x == id))
+                        .unwrap_or(0);
+                    let next_idx = if key == "down" {
+                        (cur_idx + 1).min(ids.len() - 1)
+                    } else {
+                        cur_idx.saturating_sub(1)
+                    };
+                    self.selected_entry_id = Some(ids[next_idx].clone());
+                    self.reveal_password = false;
+                    self.reveal_api_token = false;
+                    self.rebuild_menus();
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn tr<'a>(&'a self, key: &'a str) -> &'a str {
@@ -989,17 +1202,7 @@ impl PasswordsView {
         let in_modal = self.modal != ActiveModal::None;
 
         if key == "escape" {
-            if self.menu_state.open_menu.is_some() {
-                self.menu_state.close();
-            } else if self.context_menu.is_some() {
-                self.context_menu = None;
-            } else if in_modal {
-                self.close_modal();
-            } else if !self.search_query.is_empty() {
-                self.search_query.clear();
-                self.ensure_valid_selection();
-            }
-            cx.notify();
+            self.handle_named_key("escape", false, cx);
             return;
         }
 
@@ -1038,90 +1241,8 @@ impl PasswordsView {
             return;
         }
 
-        if key == "tab" && matches!(self.modal, ActiveModal::EditItem { .. }) {
-            const EDIT_FIELDS: [ActiveField; 7] = [
-                ActiveField::EditTitle,
-                ActiveField::EditUser,
-                ActiveField::EditPassword,
-                ActiveField::EditUrl,
-                ActiveField::EditTotp,
-                ActiveField::EditApiToken,
-                ActiveField::EditNotes,
-            ];
-            let cur = EDIT_FIELDS
-                .iter()
-                .position(|&f| f == self.active_field)
-                .unwrap_or(0);
-            let next = if mods.shift {
-                (cur + EDIT_FIELDS.len() - 1) % EDIT_FIELDS.len()
-            } else {
-                (cur + 1) % EDIT_FIELDS.len()
-            };
-            self.active_field = EDIT_FIELDS[next];
-            cx.notify();
-            return;
-        }
-
-        if key == "enter" || key == "return" {
-            match self.active_field {
-                ActiveField::MasterPassword => {
-                    self.unlock_vault(cx);
-                    return;
-                }
-                ActiveField::EditTitle
-                | ActiveField::EditUser
-                | ActiveField::EditPassword
-                | ActiveField::EditUrl
-                | ActiveField::EditTotp
-                | ActiveField::EditApiToken => {
-                    self.commit_edit_draft(cx);
-                    return;
-                }
-                ActiveField::EditNotes => {
-                    self.insert_into_active_field("\n");
-                    cx.notify();
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        if key == "backspace" {
-            self.backspace_active_field();
-            if self.active_field == ActiveField::Search {
-                self.ensure_valid_selection();
-            }
-            cx.notify();
-            return;
-        }
-
-        if self.active_field == ActiveField::None
-            && self.unlocked
-            && !in_modal
-            && (key == "up" || key == "down")
-        {
-            let ids: Vec<String> = self
-                .filtered_entries()
-                .into_iter()
-                .map(VaultEntry::id_hex)
-                .collect();
-            if !ids.is_empty() {
-                let cur_idx = self
-                    .selected_entry_id
-                    .as_deref()
-                    .and_then(|id| ids.iter().position(|x| x == id))
-                    .unwrap_or(0);
-                let next_idx = if key == "down" {
-                    (cur_idx + 1).min(ids.len() - 1)
-                } else {
-                    cur_idx.saturating_sub(1)
-                };
-                self.selected_entry_id = Some(ids[next_idx].clone());
-                self.reveal_password = false;
-                self.reveal_api_token = false;
-                self.rebuild_menus();
-                cx.notify();
-            }
+        if matches!(key, "tab" | "enter" | "return" | "backspace" | "up" | "down") {
+            self.handle_named_key(key, mods.shift, cx);
             return;
         }
 
@@ -3519,5 +3640,109 @@ impl PasswordsView {
                     })
                     .child(dialog_content),
             )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum E2eAction {
+    SleepMs(u64),
+    WaitLocked(u64),
+    ClearField,
+    TypeText(String),
+    TypeEnv(String),
+    Key(String),
+    Cmd(PwCmd),
+    Marker(String),
+}
+
+fn parse_e2e_actions(script: &str) -> Vec<E2eAction> {
+    let mut out = Vec::new();
+    for line in script.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (verb, rest) = match trimmed.split_once(char::is_whitespace) {
+            Some((v, r)) => (v, r.trim()),
+            None => (trimmed, ""),
+        };
+        match verb {
+            "sleep" => {
+                if let Ok(ms) = rest.parse::<u64>() {
+                    out.push(E2eAction::SleepMs(ms.clamp(10, 10_000)));
+                }
+            }
+            "wait_locked" => {
+                if let Ok(ms) = rest.parse::<u64>() {
+                    out.push(E2eAction::WaitLocked(ms.clamp(100, 15_000)));
+                }
+            }
+            "clear" => out.push(E2eAction::ClearField),
+            "type" if !rest.is_empty() => out.push(E2eAction::TypeText(rest.to_string())),
+            "type_env" if !rest.is_empty() => out.push(E2eAction::TypeEnv(rest.to_string())),
+            "key" if !rest.is_empty() => out.push(E2eAction::Key(rest.to_ascii_lowercase())),
+            "marker" if !rest.is_empty() => out.push(E2eAction::Marker(rest.to_string())),
+            "cmd" => {
+                let cmd = match rest {
+                    "new" => Some(PwCmd::NewItem),
+                    "edit" => Some(PwCmd::EditSelected),
+                    "save" => Some(PwCmd::SaveVault),
+                    "gen" => Some(PwCmd::OpenGenerator),
+                    "audit" => Some(PwCmd::OpenAudit),
+                    "lock" => Some(PwCmd::LockVault),
+                    "quit" => Some(PwCmd::Quit),
+                    "copy-user" => Some(PwCmd::CopyUser),
+                    "copy-pass" => Some(PwCmd::CopyPass),
+                    "copy-totp" => Some(PwCmd::CopyTotp),
+                    "delete" | "restore" => Some(PwCmd::DeleteOrRestore),
+                    "purge" => Some(PwCmd::PurgeSelected),
+                    "filter-all" => Some(PwCmd::FilterAll),
+                    "filter-totp" => Some(PwCmd::FilterTotp),
+                    "filter-ssh" => Some(PwCmd::FilterSsh),
+                    "filter-api" => Some(PwCmd::FilterApi),
+                    "filter-deleted" => Some(PwCmd::FilterDeleted),
+                    _ => None,
+                };
+                if let Some(c) = cmd {
+                    out.push(E2eAction::Cmd(c));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_e2e_action_script_safely() {
+        let script = r#"
+            # comment
+            sleep 250
+            type_env PW_MASTER
+            key enter
+            cmd gen
+            cmd audit
+            cmd new
+            type Renku GUI Entry
+            key tab
+            wait_locked 5000
+            marker /tmp/m1
+        "#;
+        let actions = parse_e2e_actions(script);
+        assert_eq!(actions.len(), 10);
+        assert_eq!(actions[0], E2eAction::SleepMs(250));
+        assert_eq!(actions[1], E2eAction::TypeEnv("PW_MASTER".to_string()));
+        assert_eq!(actions[2], E2eAction::Key("enter".to_string()));
+        assert_eq!(actions[3], E2eAction::Cmd(PwCmd::OpenGenerator));
+        assert_eq!(actions[4], E2eAction::Cmd(PwCmd::OpenAudit));
+        assert_eq!(actions[5], E2eAction::Cmd(PwCmd::NewItem));
+        assert_eq!(actions[6], E2eAction::TypeText("Renku GUI Entry".to_string()));
+        assert_eq!(actions[7], E2eAction::Key("tab".to_string()));
+        assert_eq!(actions[8], E2eAction::WaitLocked(5000));
+        assert_eq!(actions[9], E2eAction::Marker("/tmp/m1".to_string()));
     }
 }
