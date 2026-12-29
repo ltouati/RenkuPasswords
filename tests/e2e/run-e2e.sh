@@ -358,7 +358,7 @@ sleep 1200
 cmd quit
 EOF
 
-  clipboard -c >/dev/null 2>&1 || true
+  clipboard -r >/dev/null 2>&1 || true
   /boot/system/apps/Passwords --locked --vault "$VAULT" --light --locale en \
     --settings-dir "$WORK/state" --e2e-actions "$ACTIONS" \
     < /dev/null > /tmp/pw_gui_lock.log 2>&1 &
