@@ -182,105 +182,8 @@ case_ed25519_ssh_keygen_export_and_agent() {
     SSH_AUTH_SOCK="$AGENT_SOCK" ssh-add -L | grep -q "^ssh-ed25519 "
   fi
 
-  python3 - "$AGENT_SOCK" <<'PY'
-import hashlib, socket, struct, sys
-
-def take_str(buf, off):
-    n = struct.unpack(">I", buf[off:off + 4])[0]
-    return buf[off + 4:off + 4 + n], off + 4 + n
-
-def put_str(b):
-    return struct.pack(">I", len(b)) + b
-
-def ed25519_verify(pub, msg, sig):
-    assert len(pub) == 32 and len(sig) == 64
-    p = (1 << 255) - 19
-    L = (1 << 252) + 27742317777372353535851937790883648493
-    d = (-121665 * pow(121666, p - 2, p)) % p
-    I = pow(2, (p - 1) // 4, p)
-    def xrecover(y):
-        xx = (y * y - 1) * pow(d * y * y + 1, p - 2, p) % p
-        x = pow(xx, (p + 3) // 8, p)
-        if (x * x - xx) % p != 0:
-            x = (x * I) % p
-        return p - x if (x & 1) else x
-    def decodepoint(b):
-        y = int.from_bytes(b, "little") & ((1 << 255) - 1)
-        x = xrecover(y)
-        if (x & 1) != ((b[31] >> 7) & 1):
-            x = p - x
-        return (x, y, 1, (x * y) % p)
-    def add(P, Q):
-        X1, Y1, Z1, T1 = P
-        X2, Y2, Z2, T2 = Q
-        A = ((Y1 - X1) * (Y2 - X2)) % p
-        B = ((Y1 + X1) * (Y2 + X2)) % p
-        C = (2 * d * T1 * T2) % p
-        D = (2 * Z1 * Z2) % p
-        E, F, G, H = (B - A) % p, (D - C) % p, (D + C) % p, (B + A) % p
-        return ((E * F) % p, (G * H) % p, (F * G) % p, (E * H) % p)
-    def scalarmult(P, e):
-        Q = (0, 1, 1, 0)
-        while e > 0:
-            if e & 1:
-                Q = add(Q, P)
-            P = add(P, P)
-            e >>= 1
-        return Q
-    By = (4 * pow(5, p - 2, p)) % p
-    Bx = xrecover(By)
-    if Bx & 1:
-        Bx = p - Bx
-    B = (Bx, By, 1, (Bx * By) % p)
-    A = decodepoint(pub)
-    R = decodepoint(sig[:32])
-    S = int.from_bytes(sig[32:], "little")
-    if S >= L:
-        return False
-    h = int.from_bytes(hashlib.sha512(sig[:32] + pub + msg).digest(), "little") % L
-    lhs = scalarmult(B, S)
-    rhs = add(R, scalarmult(A, h))
-    return (lhs[0] * rhs[2] - rhs[0] * lhs[2]) % p == 0 and (lhs[1] * rhs[2] - rhs[1] * lhs[2]) % p == 0
-
-def rpc(sock, payload):
-    sock.sendall(struct.pack(">I", len(payload)) + payload)
-    hdr = sock.recv(4)
-    assert len(hdr) == 4, "short header"
-    n = struct.unpack(">I", hdr)[0]
-    body = b""
-    while len(body) < n:
-        chunk = sock.recv(n - len(body))
-        assert chunk, "unexpected EOF"
-        body += chunk
-    return body
-
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(5.0)
-s.connect(sys.argv[1])
-
-# 1. SSH_AGENTC_REQUEST_IDENTITIES (11) -> SSH_AGENT_IDENTITIES_ANSWER (12)
-r1 = rpc(s, bytes([11]))
-assert r1[0] == 12, f"expected 12, got {r1[0]}"
-count = struct.unpack(">I", r1[1:5])[0]
-assert count == 1, f"expected 1 identity, got {count}"
-key_blob, off = take_str(r1, 5)
-algo, koff = take_str(key_blob, 0)
-pub_raw, _ = take_str(key_blob, koff)
-assert algo == b"ssh-ed25519" and len(pub_raw) == 32
-
-# 2. SSH_AGENTC_SIGN_REQUEST (13) -> SSH_AGENT_SIGN_RESPONSE (14) + RFC 8032 verify
-challenge = b"renkuos-qemu-e2e-ssh-agent-challenge-2026"
-r2 = rpc(s, bytes([13]) + put_str(key_blob) + put_str(challenge) + struct.pack(">I", 0))
-assert r2[0] == 14, f"expected 14, got {r2[0]}"
-sig_blob, _ = take_str(r2, 1)
-sig_algo, soff = take_str(sig_blob, 0)
-sig_raw, _ = take_str(sig_blob, soff)
-assert sig_algo == b"ssh-ed25519" and len(sig_raw) == 64
-assert ed25519_verify(pub_raw, challenge, sig_raw), "Ed25519 signature verification failed!"
-assert not ed25519_verify(pub_raw, challenge + b"X", sig_raw), "Tampered message verified!"
-s.close()
-print("[OK] Verified live ssh-agent REQUEST_IDENTITIES & RFC 8032 SIGN_REQUEST on Haiku")
-PY
+  # Verify REQUEST_IDENTITIES + SIGN_REQUEST + Ed25519 signature natively (zero Python dependency)
+  /boot/system/bin/renku-passwords ssh-agent-verify --socket "$AGENT_SOCK"
 
   # Quick-lock via CLI must stop the ssh-agent cleanly without kill -9
   /boot/system/bin/renku-passwords lock --settings-dir "$WORK/state"
@@ -465,8 +368,8 @@ EOF
   wait_marker "$WORK/markers/m_lock_unlocked.txt" 20
   grep -q "unlocked=true" "$WORK/markers/m_lock_unlocked.txt"
 
-  # Expected first entry (GitHub) password from KDBX 4 vault
-  EXPECTED_PW="$(/boot/system/bin/renku-passwords get --vault "$VAULT" --title "GitHub" --password-env PW_MASTER --show-password --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])')"
+  # Expected first entry (GitHub) password from KDBX 4 vault (pure POSIX sed, zero python3)
+  EXPECTED_PW="$(/boot/system/bin/renku-passwords get --vault "$VAULT" --title "GitHub" --password-env PW_MASTER --show-password | sed -n 's/^Password: //p')"
   test -n "$EXPECTED_PW"
 
   # Send native Haiku B_COPY via hey -> copies selected entry password into be_clipboard

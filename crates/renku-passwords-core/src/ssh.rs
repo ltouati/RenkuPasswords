@@ -9,7 +9,7 @@ use crate::fs_util::{atomic_write_file, ensure_private_dir};
 use crate::secret::{SecretString, fill_random};
 use crate::state::LockState;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -485,6 +485,89 @@ fn write_agent_packet(stream: &mut UnixStream, payload: &[u8]) -> std::io::Resul
     stream.flush()
 }
 
+fn read_agent_packet(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("failed reading ssh-agent packet header: {e}"))?;
+    let pkt_len = u32::from_be_bytes(len_buf) as usize;
+    if pkt_len == 0 || pkt_len > MAX_AGENT_PACKET_BYTES {
+        return Err(format!("invalid ssh-agent response packet length {pkt_len}"));
+    }
+    let mut body = vec![0u8; pkt_len];
+    stream
+        .read_exact(&mut body)
+        .map_err(|e| format!("failed reading ssh-agent packet body: {e}"))?;
+    Ok(body)
+}
+
+/// Connects to a live OpenSSH `ssh-agent` Unix socket, lists Ed25519 identities
+/// (`SSH_AGENTC_REQUEST_IDENTITIES`), signs a CSPRNG challenge (`SSH_AGENTC_SIGN_REQUEST`),
+/// and cryptographically verifies the returned Ed25519 signature.
+pub fn verify_ssh_agent_socket(socket_path: &Path) -> Result<usize, String> {
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|e| format!("failed connecting to {}: {e}", socket_path.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    write_agent_packet(&mut stream, &[SSH_AGENTC_REQUEST_IDENTITIES])
+        .map_err(|e| format!("REQUEST_IDENTITIES send failed: {e}"))?;
+    let r1 = read_agent_packet(&mut stream)?;
+    if r1.first().copied() != Some(SSH_AGENT_IDENTITIES_ANSWER) {
+        return Err(format!("unexpected ssh-agent reply {:?}", r1.first()));
+    }
+    let mut cur = &r1[1..];
+    let count = take_u32(&mut cur)? as usize;
+    if count == 0 {
+        return Err("ssh-agent returned 0 identities".to_string());
+    }
+    let key_blob = take_ssh_str(&mut cur)?;
+    let _comment = take_ssh_str(&mut cur)?;
+    let mut kcur = key_blob;
+    let algo = take_ssh_str(&mut kcur)?;
+    if algo != SSH_ED25519_ALGO.as_bytes() {
+        return Err("first ssh-agent identity is not ssh-ed25519".to_string());
+    }
+    let pub_raw = take_ssh_str(&mut kcur)?;
+    let pub_arr: [u8; 32] = pub_raw
+        .try_into()
+        .map_err(|_| "invalid Ed25519 public key length in ssh-agent reply".to_string())?;
+    let verifying =
+        VerifyingKey::from_bytes(&pub_arr).map_err(|e| format!("invalid Ed25519 public key: {e}"))?;
+
+    let mut challenge = [0u8; 32];
+    fill_random(&mut challenge)?;
+    let mut req = Vec::with_capacity(key_blob.len() + 48);
+    req.push(SSH_AGENTC_SIGN_REQUEST);
+    put_ssh_str(&mut req, key_blob);
+    put_ssh_str(&mut req, &challenge);
+    req.extend_from_slice(&0u32.to_be_bytes());
+    write_agent_packet(&mut stream, &req)
+        .map_err(|e| format!("SIGN_REQUEST send failed: {e}"))?;
+
+    let r2 = read_agent_packet(&mut stream)?;
+    if r2.first().copied() != Some(SSH_AGENT_SIGN_RESPONSE) {
+        return Err(format!("unexpected SIGN_REQUEST reply {:?}", r2.first()));
+    }
+    let mut scur = &r2[1..];
+    let mut sig_blob = take_ssh_str(&mut scur)?;
+    if take_ssh_str(&mut sig_blob)? != SSH_ED25519_ALGO.as_bytes() {
+        return Err("unexpected signature algorithm in SIGN_RESPONSE".to_string());
+    }
+    let sig_raw = take_ssh_str(&mut sig_blob)?;
+    let sig = Signature::from_slice(sig_raw)
+        .map_err(|e| format!("invalid Ed25519 signature bytes: {e}"))?;
+    verifying
+        .verify(&challenge, &sig)
+        .map_err(|e| format!("Ed25519 signature verification failed: {e}"))?;
+    let mut tampered = challenge;
+    tampered[0] ^= 0xFF;
+    if verifying.verify(&tampered, &sig).is_ok() {
+        return Err("tampered challenge unexpectedly verified".to_string());
+    }
+    Ok(count)
+}
+
 fn sanitize_comment(comment: &str) -> String {
     comment
         .chars()
@@ -630,6 +713,9 @@ mod tests {
         let raw_sig = take_ssh_str(&mut sig_blob).unwrap();
         let sig = Signature::from_slice(raw_sig).unwrap();
         verifying.verify(challenge, &sig).unwrap();
+
+        // 2b. Verify high-level `verify_ssh_agent_socket` helper end-to-end
+        assert_eq!(verify_ssh_agent_socket(&sock).unwrap(), 1);
 
         // 3. Quick-lock via LockState immediately shuts down agent & removes socket
         LockState::request_lock(&state_dir).unwrap();

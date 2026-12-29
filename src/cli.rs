@@ -20,7 +20,7 @@ use renku_passwords_core::model::{
 use renku_passwords_core::secret::SecretString;
 use renku_passwords_core::ssh::{
     AgentIdentity, SshKeyPair, export_keypair_to_ssh_dir_with_opts, generate_ed25519_keypair,
-    run_ssh_agent_with_lock,
+    run_ssh_agent_with_lock, verify_ssh_agent_socket,
 };
 use renku_passwords_core::state::{LockState, default_state_dir};
 use renku_passwords_core::totp::TotpConfig;
@@ -60,6 +60,7 @@ pub fn print_help() {
     println!("  ssh-keygen --vault <file> --title <T> [--comment <C>] [--key-name <N>] [--group <G>] [--password-env <VAR>]");
     println!("  ssh-export --vault <file> --title <T> --ssh-dir <DIR> [--name <N>] [--overwrite] [--password-env <VAR>]");
     println!("  ssh-agent  --vault <file> --socket <PATH> [--settings-dir <DIR>] [--password-env <VAR>]");
+    println!("  ssh-agent-verify --socket <PATH>");
     println!("  lock   [--settings-dir <DIR>]");
     println!("  status [--settings-dir <DIR>] [--json]");
     println!("  -h, --help                Show this help message");
@@ -78,6 +79,7 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "ssh-keygen"
             | "ssh-export"
             | "ssh-agent"
+            | "ssh-agent-verify"
             | "lock"
             | "status"
     )
@@ -95,6 +97,7 @@ pub fn run_cli(cmd: &str, args: &[String]) -> Result<(), String> {
         "ssh-keygen" => cmd_ssh_keygen(args),
         "ssh-export" => cmd_ssh_export(args),
         "ssh-agent" => cmd_ssh_agent(args),
+        "ssh-agent-verify" => cmd_ssh_agent_verify(args),
         "lock" => cmd_lock(args),
         "status" => cmd_status(args),
         other => Err(format!("unknown subcommand '{other}'")),
@@ -595,6 +598,14 @@ fn cmd_ssh_agent(args: &[String]) -> Result<(), String> {
     );
     let stop = Arc::new(AtomicBool::new(false));
     run_ssh_agent_with_lock(Path::new(socket), identities, stop, Some(&state_dir))
+}
+
+fn cmd_ssh_agent_verify(args: &[String]) -> Result<(), String> {
+    let parsed = ParsedArgs::parse(args, &["--socket"], &[])?;
+    let socket = parsed.val("--socket").ok_or("--socket is required")?;
+    let count = verify_ssh_agent_socket(Path::new(socket))?;
+    println!("[OK] Verified {count} Ed25519 identity & live SIGN_REQUEST on {socket}");
+    Ok(())
 }
 
 fn cmd_lock(args: &[String]) -> Result<(), String> {
