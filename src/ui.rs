@@ -1223,8 +1223,10 @@ impl Render for PasswordsView {
         let fg = self.theme.panel_text;
         let muted = lerp_color(fg, bg_card, 0.45);
         let accent_blue = self.theme.control_highlight;
-        let sel_bg = lerp_color(self.theme.list_selected_bg, accent_blue, if dark { 0.28 } else { 0.14 });
-        let sel_border = lerp_color(accent_blue, bg_card, 0.45);
+        // Soft, luminous tinted selection surface derived from doc_bg + theme accent
+        let sel_bg = lerp_color(bg_card, accent_blue, if dark { 0.32 } else { 0.13 });
+        let sel_border = lerp_color(accent_blue, bg_card, if dark { 0.25 } else { 0.42 });
+        let sel_muted = lerp_color(fg, sel_bg, 0.32);
 
         let font_sz = self.theme.plain_font_size.clamp(12.0, 24.0);
         let ui_scale = (font_sz / 12.0).clamp(1.0, 2.0);
@@ -1276,7 +1278,7 @@ impl Render for PasswordsView {
         };
         let search_box = div()
             .id("pw-search-box")
-            .w(px(s(236.0)))
+            .w(px(s(264.0)))
             .h(px(s(28.0)))
             .px(px(s(9.0)))
             .rounded(px(6.0))
@@ -1442,38 +1444,60 @@ impl Render for PasswordsView {
                     ),
             );
 
-        // 3. Three-Pane Body
-        let sidebar = self.render_sidebar(
-            bg_sidebar, bg_card, border, hairline, fg, muted, sel_bg, sel_border, font_sz,
-            small_sz, ui_scale, cx,
-        );
-        let middle = self.render_entry_list(
-            bg_list, border, hairline, fg, muted, sel_bg, font_sz, small_sz, ui_scale, cx,
-        );
-        let inspector = self.render_inspector(
-            bg_inspector,
-            bg_card,
-            border,
-            hairline,
-            fg,
-            muted,
-            accent_blue,
-            font_sz,
-            small_sz,
-            title_sz,
-            ui_scale,
-            dark,
-            cx,
-        );
-
-        let body = div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_row()
-            .child(sidebar)
-            .child(middle)
-            .child(inspector);
+        // 3. Three-Pane Body (or clean centered Unlock screen when locked — no hollow 0-count panes)
+        let body = if !self.unlocked {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .child(self.render_unlock_pane(
+                    bg_inspector,
+                    bg_card,
+                    border,
+                    fg,
+                    muted,
+                    accent_blue,
+                    font_sz,
+                    small_sz,
+                    title_sz,
+                    ui_scale,
+                    dark,
+                    cx,
+                ))
+        } else {
+            let sidebar = self.render_sidebar(
+                bg_sidebar, bg_card, border, hairline, fg, muted, sel_bg, sel_border, sel_muted,
+                font_sz, small_sz, ui_scale, cx,
+            );
+            let middle = self.render_entry_list(
+                bg_list, border, hairline, fg, muted, sel_bg, sel_muted, font_sz, small_sz,
+                ui_scale, cx,
+            );
+            let inspector = self.render_inspector(
+                bg_inspector,
+                bg_card,
+                border,
+                hairline,
+                fg,
+                muted,
+                accent_blue,
+                font_sz,
+                small_sz,
+                title_sz,
+                ui_scale,
+                dark,
+                cx,
+            );
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .child(sidebar)
+                .child(middle)
+                .child(inspector)
+        };
 
         // 4. Beveled Bottom Status Bar
         let vault_filename = self
@@ -1663,6 +1687,7 @@ impl PasswordsView {
         muted: u32,
         sel_bg: u32,
         sel_border: u32,
+        sel_muted: u32,
         font_sz: f32,
         small_sz: f32,
         ui_scale: f32,
@@ -1712,7 +1737,7 @@ impl PasswordsView {
                 .child(
                     div()
                         .text_size(px(small_sz))
-                        .text_color(rgb(muted))
+                        .text_color(rgb(if active { sel_muted } else { muted }))
                         .child(count.to_string()),
                 )
         };
@@ -1910,6 +1935,7 @@ impl PasswordsView {
         fg: u32,
         muted: u32,
         sel_bg: u32,
+        sel_muted: u32,
         font_sz: f32,
         small_sz: f32,
         ui_scale: f32,
@@ -1941,19 +1967,8 @@ impl PasswordsView {
             .p(px(s(8.0)))
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(1.0))
             .overflow_y_scroll();
-
-        if !self.unlocked {
-            list = list.child(
-                div()
-                    .p(px(16.0))
-                    .text_size(px(small_sz))
-                    .text_color(rgb(muted))
-                    .child(self.tr("Locked").to_string()),
-            );
-            return list;
-        }
 
         if entries.is_empty() {
             list = list.child(
@@ -1966,22 +1981,27 @@ impl PasswordsView {
             return list;
         }
 
+        let total = entries.len();
+        let selected_idx = self
+            .selected_entry_id
+            .as_deref()
+            .and_then(|sel| entries.iter().position(|(id, _, _, _)| id == sel));
+
         for (idx, (id, title, subtitle, brand)) in entries.into_iter().enumerate() {
-            let selected = self.selected_entry_id.as_deref() == Some(id.as_str());
+            let selected = selected_idx == Some(idx);
+            let next_selected = selected_idx == Some(idx + 1);
             let click_id = id.clone();
             let ctx_id = id.clone();
             list = list.child(
                 div()
                     .id(SharedString::from(format!("pw-entry-{idx}")))
-                    .px(px(10.0))
-                    .py(px(9.0))
+                    .px(px(s(10.0)))
+                    .py(px(s(9.0)))
                     .rounded(px(8.0))
                     .bg(rgb(if selected { sel_bg } else { bg_list }))
-                    .border_b_1()
-                    .border_color(rgb(if selected { sel_bg } else { hairline }))
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(s(10.0)))
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2012,9 +2032,9 @@ impl PasswordsView {
                         }),
                     )
                     .child(
-                        img(pw_icon_image(PwIcon::ServiceBadge { brand }, 32, fg))
-                            .w(px(32.0))
-                            .h(px(32.0))
+                        img(pw_icon_image(PwIcon::ServiceBadge { brand }, s(32.0) as u32, fg))
+                            .w(px(s(32.0)))
+                            .h(px(s(32.0)))
                             .flex_shrink_0(),
                     )
                     .child(
@@ -2036,11 +2056,15 @@ impl PasswordsView {
                                 div()
                                     .overflow_hidden()
                                     .text_size(px(small_sz))
-                                    .text_color(rgb(muted))
+                                    .text_color(rgb(if selected { sel_muted } else { muted }))
                                     .child(subtitle),
                             ),
                     ),
             );
+            // Crisp hairline divider only between unselected adjacent rows
+            if idx + 1 < total && !selected && !next_selected {
+                list = list.child(div().h(px(1.0)).mx(px(s(10.0))).bg(rgb(hairline)));
+            }
         }
 
         list
@@ -2715,6 +2739,8 @@ impl PasswordsView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
+                            .pr(px(s(8.0)))
                             .text_size(px(font_sz))
                             .text_color(rgb(fg))
                             .child(entry.notes.clone()),
