@@ -1,0 +1,3497 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! BeOS × Apple Passwords 3-pane GPUI interface for RenkuPasswords.
+//!
+//! Layout:
+//! - Native Haiku `File | Edit | Vault | View` menu bar (`renku_menu_bar_interactive`)
+//! - Icon-free top toolbar (`Search passwords…`, `+ New Item`, `Generate`, `● Unlocked`, `Lock`)
+//! - Left sidebar: 2×2 category tiles (`All`, `2FA Codes`, `SSH Keys`, `API Tokens`),
+//!   BeOS-folder `VAULTS` list, and bottom `Recently Deleted`
+//! - Middle list: scannable entries with service badges & soft-blue active highlight
+//! - Right inspector: floating grouped cards with hairline dividers, one-click `Copy`,
+//!   eye reveal toggle, live tabular TOTP + countdown ring, strength pill, SSH key & notes
+//! - Beveled bottom status bar with vault file, auto-lock countdown, item count & clipboard timer
+
+#![forbid(unsafe_code)]
+
+use crate::icons::{PwIcon, ServiceBrand, pw_icon_image};
+use gpui::{
+    ClipboardItem, Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, img, px, rgb,
+};
+use renku_kit::menu_bar::{MenuBarState, TopMenu};
+use renku_kit::theme::lerp_color;
+use renku_kit::{
+    HaikuTheme, MenuItem, drain_evicted_aa_images, renku_menu_bar_backdrop,
+    renku_menu_bar_interactive, renku_popup_menu_items,
+};
+use renku_passwords_core::generator::{
+    PassphraseOptions, PasswordOptions, StrengthLevel, evaluate_passphrase_strength,
+    evaluate_strength, generate_passphrase, generate_password,
+};
+use renku_passwords_core::i18n::Catalog;
+use renku_passwords_core::kdbx4::{KdbxSaveOptions, load_vault_file, save_vault_file};
+use renku_passwords_core::model::{
+    CategoryFilter, EntryKind, Vault, VaultEntry, default_vault_path, discover_kdbx_files,
+    format_relative_age, now_unix_secs,
+};
+use renku_passwords_core::secret::{SecretString, constant_time_eq_bytes, secret_sha256};
+use renku_passwords_core::ssh::{SshKeyPair, export_keypair_to_ssh_dir, generate_ed25519_keypair};
+use renku_passwords_core::state::{LockState, PasswordSettings, default_state_dir};
+use renku_passwords_core::totp::TotpConfig;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PwCmd {
+    NewItem,
+    SaveVault,
+    ExportSsh,
+    LockVault,
+    Quit,
+    CopyUser,
+    CopyPass,
+    CopyTotp,
+    CopyUrl,
+    CopyApiToken,
+    CopySshPub,
+    EditSelected,
+    DeleteOrRestore,
+    PurgeSelected,
+    OpenAudit,
+    OpenGenerator,
+    FilterAll,
+    FilterTotp,
+    FilterSsh,
+    FilterApi,
+    FilterDeleted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveField {
+    None,
+    Search,
+    MasterPassword,
+    EditTitle,
+    EditUser,
+    EditPassword,
+    EditUrl,
+    EditTotp,
+    EditApiToken,
+    EditNotes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActiveModal {
+    None,
+    Generator,
+    Audit,
+    EditItem { editing_id: Option<String> },
+}
+
+#[derive(Debug, Clone, Default)]
+struct EditDraft {
+    title: String,
+    username: String,
+    password: SecretString,
+    url: String,
+    totp_uri: SecretString,
+    api_token: SecretString,
+    ssh_key_name: String,
+    ssh_public_key: String,
+    ssh_private_key: SecretString,
+    ssh_fingerprint: String,
+    notes: String,
+    vault_group: String,
+    kind: EntryKind,
+}
+
+struct ContextMenuState {
+    entry_id: String,
+    x: f32,
+    y: f32,
+}
+
+struct ClipboardTimer {
+    secret_hash: [u8; 32],
+    expires_at: Instant,
+}
+
+impl EditDraft {
+    fn clear_secrets(&mut self) {
+        self.password.clear();
+        self.totp_uri.clear();
+        self.api_token.clear();
+        self.ssh_private_key.clear();
+        self.notes.zeroize();
+        *self = Self::default();
+    }
+}
+
+pub struct PasswordsView {
+    theme: HaikuTheme,
+    catalog: Catalog,
+    focus_handle: FocusHandle,
+    menu_state: MenuBarState,
+    menu_commands: Vec<Vec<Option<PwCmd>>>,
+
+    // Vault & security state
+    demo_mode: bool,
+    vault_path: PathBuf,
+    vault_exists_cached: bool,
+    discovered_vault_count: usize,
+    state_dir: PathBuf,
+    settings: PasswordSettings,
+    unlocked: bool,
+    vault: Option<Vault>,
+    master_password: Option<SecretString>,
+    master_input: SecretString,
+    unlock_error: Option<String>,
+    last_activity: Instant,
+    last_known_lock_seq: u64,
+
+    // Navigation & selection
+    category: CategoryFilter,
+    selected_group: Option<String>,
+    search_query: String,
+    selected_entry_id: Option<String>,
+    reveal_password: bool,
+    reveal_api_token: bool,
+    reveal_edit_secrets: bool,
+    active_field: ActiveField,
+
+    // Modals, generator & context menu
+    modal: ActiveModal,
+    draft: EditDraft,
+    gen_passphrase_mode: bool,
+    gen_pw_opts: PasswordOptions,
+    gen_phrase_opts: PassphraseOptions,
+    gen_preview: SecretString,
+    context_menu: Option<ContextMenuState>,
+
+    // Feedback & live timers
+    clipboard_timer: Option<ClipboardTimer>,
+    toast_msg: Option<(String, Instant)>,
+    now_unix: u64,
+}
+
+impl Drop for PasswordsView {
+    fn drop(&mut self) {
+        if let Some(mut v) = self.vault.take() {
+            v.zeroize_all();
+        }
+        if let Some(mut mp) = self.master_password.take() {
+            mp.clear();
+        }
+        self.master_input.clear();
+        self.draft.clear_secrets();
+        self.gen_preview.clear();
+        if !self.demo_mode && self.unlocked {
+            let _ = LockState::request_lock(&self.state_dir);
+        }
+    }
+}
+
+impl PasswordsView {
+    pub fn new(
+        theme: HaikuTheme,
+        catalog: Catalog,
+        vault_path: Option<PathBuf>,
+        demo_mode: bool,
+        start_locked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        let state_dir = default_state_dir();
+        let settings = PasswordSettings::load_from_dir(&state_dir);
+        let resolved_path = vault_path.unwrap_or_else(default_vault_path);
+        let vault_exists_cached = resolved_path.exists() || demo_mode;
+        let discovered_vault_count = discover_kdbx_files(
+            resolved_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+        )
+        .len()
+        .max(1);
+
+        let (unlocked, vault, selected_entry_id, active_field) = if demo_mode && !start_locked {
+            let v = Vault::build_demo_vault();
+            let first = v.entries.iter().find(|e| !e.deleted).map(VaultEntry::id_hex);
+            // Demo mode never modifies real user lock_state.json
+            (true, Some(v), first, ActiveField::None)
+        } else {
+            (false, None, None, ActiveField::MasterPassword)
+        };
+
+        let gen_pw_opts = PasswordOptions::default();
+        let gen_preview =
+            generate_password(&gen_pw_opts).unwrap_or_else(|_| SecretString::new("RenkuOS-Pass-2026!"));
+        let last_known_lock_seq = if demo_mode {
+            0
+        } else {
+            LockState::load_from_dir(&state_dir).lock_seq
+        };
+
+        let mut view = Self {
+            theme,
+            catalog,
+            focus_handle,
+            menu_state: MenuBarState::new(Vec::new()),
+            menu_commands: Vec::new(),
+            demo_mode,
+            vault_path: resolved_path,
+            vault_exists_cached,
+            discovered_vault_count,
+            state_dir,
+            settings,
+            unlocked,
+            vault,
+            master_password: None,
+            master_input: SecretString::default(),
+            unlock_error: None,
+            last_activity: Instant::now(),
+            last_known_lock_seq,
+            category: CategoryFilter::All,
+            selected_group: None,
+            search_query: String::new(),
+            selected_entry_id,
+            reveal_password: false,
+            reveal_api_token: false,
+            reveal_edit_secrets: false,
+            active_field,
+            modal: ActiveModal::None,
+            draft: EditDraft::default(),
+            gen_passphrase_mode: false,
+            gen_pw_opts,
+            gen_phrase_opts: PassphraseOptions::default(),
+            gen_preview,
+            context_menu: None,
+            clipboard_timer: None,
+            toast_msg: None,
+            now_unix: now_unix_secs(),
+        };
+        view.rebuild_menus();
+
+        // 1-second background ticker for TOTP countdown ring, clipboard auto-clear,
+        // auto-lock idle timeout, and Control Center / SpotLight lock requests.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep = this.update(cx, |v, cx| v.on_tick(cx)).is_ok();
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        view
+    }
+
+    fn tr<'a>(&'a self, key: &'a str) -> &'a str {
+        self.catalog.tr(key)
+    }
+
+    fn tr_fmt(&self, key: &str, replacements: &[(&str, &str)]) -> String {
+        self.catalog.tr_fmt(key, replacements)
+    }
+
+    fn is_dark(&self) -> bool {
+        let bg = self.theme.panel_bg;
+        let lum = (((bg >> 16) & 0xff) * 299 + ((bg >> 8) & 0xff) * 587 + (bg & 0xff) * 114) / 1000;
+        lum < 128
+    }
+
+    fn touch_activity(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast_msg = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
+    }
+
+    fn refresh_vault_discovery_cache(&mut self) {
+        self.vault_exists_cached = self.vault_path.exists() || self.demo_mode;
+        self.discovered_vault_count = discover_kdbx_files(
+            self.vault_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+        )
+        .len()
+        .max(1);
+    }
+
+    fn close_modal(&mut self) {
+        self.draft.clear_secrets();
+        self.reveal_edit_secrets = false;
+        self.modal = ActiveModal::None;
+        self.active_field = if self.unlocked {
+            ActiveField::None
+        } else {
+            ActiveField::MasterPassword
+        };
+    }
+
+    fn on_tick(&mut self, cx: &mut Context<Self>) {
+        self.now_unix = now_unix_secs();
+        let mut needs_redraw = self.unlocked || self.clipboard_timer.is_some();
+
+        // Clear expired toast
+        if let Some((_, until)) = &self.toast_msg {
+            needs_redraw = true;
+            if Instant::now() >= *until {
+                self.toast_msg = None;
+            }
+        }
+
+        // Auto-clear clipboard if our copied secret hash still matches clipboard text
+        if let Some(ref ct) = self.clipboard_timer
+            && Instant::now() >= ct.expires_at
+        {
+            if let Some(cur) = cx.read_from_clipboard()
+                && let Some(txt) = cur.text()
+                && constant_time_eq_bytes(&secret_sha256(&txt), &ct.secret_hash)
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+            }
+            self.clipboard_timer = None;
+            needs_redraw = true;
+        }
+
+        // Enforce auto-lock timeout & external quick-lock signals (Control Center / SpotLight)
+        if self.unlocked && !self.demo_mode {
+            let idle_limit = Duration::from_secs(u64::from(self.settings.auto_lock_minutes.max(1)) * 60);
+            let ext_lock = LockState::load_from_dir(&self.state_dir);
+            let external_requested = !ext_lock.unlocked
+                && (ext_lock.lock_seq > self.last_known_lock_seq || self.last_known_lock_seq == 0 && ext_lock.lock_requested_at > 0);
+            if external_requested || self.last_activity.elapsed() >= idle_limit {
+                self.last_known_lock_seq = ext_lock.lock_seq;
+                self.lock_vault(cx);
+                return;
+            }
+        }
+
+        if needs_redraw {
+            cx.notify();
+        }
+    }
+
+    fn rebuild_menus(&mut self) {
+        let unlocked = self.unlocked;
+        let has_sel = unlocked && self.current_entry().is_some();
+        let has_totp = self.current_entry().is_some_and(VaultEntry::has_totp);
+        let has_ssh = self
+            .current_entry()
+            .is_some_and(|e| !e.ssh_private_key.is_empty());
+        let is_del = self.category == CategoryFilter::RecentlyDeleted;
+
+        let file_items = vec![
+            (
+                MenuItem::action(self.tr("New Item…"))
+                    .with_shortcut("Alt+N")
+                    .with_enabled(unlocked),
+                Some(PwCmd::NewItem),
+            ),
+            (
+                MenuItem::action(self.tr("Save Vault"))
+                    .with_shortcut("Alt+S")
+                    .with_enabled(unlocked && !self.demo_mode),
+                Some(PwCmd::SaveVault),
+            ),
+            (
+                MenuItem::action(self.tr("Export SSH Key…")).with_enabled(has_ssh),
+                Some(PwCmd::ExportSsh),
+            ),
+            (MenuItem::Separator, None),
+            (
+                MenuItem::action(self.tr("Lock Vault"))
+                    .with_shortcut("Alt+L")
+                    .with_enabled(unlocked),
+                Some(PwCmd::LockVault),
+            ),
+            (
+                MenuItem::action(self.tr("Quit")).with_shortcut("Alt+Q"),
+                Some(PwCmd::Quit),
+            ),
+        ];
+
+        let edit_items = vec![
+            (
+                MenuItem::action(self.tr("Copy Username")).with_enabled(has_sel),
+                Some(PwCmd::CopyUser),
+            ),
+            (
+                MenuItem::action(self.tr("Copy Password"))
+                    .with_shortcut("Alt+C")
+                    .with_enabled(has_sel),
+                Some(PwCmd::CopyPass),
+            ),
+            (
+                MenuItem::action(self.tr("Copy Verification Code"))
+                    .with_shortcut("Alt+T")
+                    .with_enabled(has_totp),
+                Some(PwCmd::CopyTotp),
+            ),
+            (MenuItem::Separator, None),
+            (
+                MenuItem::action(self.tr("Edit Item…"))
+                    .with_shortcut("Alt+E")
+                    .with_enabled(has_sel),
+                Some(PwCmd::EditSelected),
+            ),
+            (
+                MenuItem::action(if is_del {
+                    self.tr("Restore Item")
+                } else {
+                    self.tr("Delete Item")
+                })
+                .with_enabled(has_sel),
+                Some(PwCmd::DeleteOrRestore),
+            ),
+        ];
+
+        let vault_items = vec![
+            (
+                MenuItem::action(self.tr("Password Generator…")).with_shortcut("Alt+G"),
+                Some(PwCmd::OpenGenerator),
+            ),
+            (
+                MenuItem::action(self.tr("Security Audit…")).with_enabled(unlocked),
+                Some(PwCmd::OpenAudit),
+            ),
+            (MenuItem::Separator, None),
+            (
+                MenuItem::action(self.tr("Lock Vault"))
+                    .with_shortcut("Alt+L")
+                    .with_enabled(unlocked),
+                Some(PwCmd::LockVault),
+            ),
+        ];
+
+        let view_items = vec![
+            (
+                MenuItem::action(self.tr("All")).with_shortcut("Alt+1"),
+                Some(PwCmd::FilterAll),
+            ),
+            (
+                MenuItem::action(self.tr("2FA Codes")).with_shortcut("Alt+2"),
+                Some(PwCmd::FilterTotp),
+            ),
+            (
+                MenuItem::action(self.tr("SSH Keys")).with_shortcut("Alt+3"),
+                Some(PwCmd::FilterSsh),
+            ),
+            (
+                MenuItem::action(self.tr("API Tokens")).with_shortcut("Alt+4"),
+                Some(PwCmd::FilterApi),
+            ),
+            (MenuItem::Separator, None),
+            (
+                MenuItem::action(self.tr("Recently Deleted")),
+                Some(PwCmd::FilterDeleted),
+            ),
+        ];
+
+        let groups = [
+            (self.tr("File"), file_items),
+            (self.tr("Edit"), edit_items),
+            (self.tr("Vault"), vault_items),
+            (self.tr("View"), view_items),
+        ];
+        let mut menus = Vec::with_capacity(groups.len());
+        let mut cmds = Vec::with_capacity(groups.len());
+        for (title, pairs) in groups {
+            let (items, c): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+            menus.push(TopMenu::new(title, items));
+            cmds.push(c);
+        }
+        let prev_open = self.menu_state.open_menu;
+        self.menu_state = MenuBarState::new(menus);
+        self.menu_state.open_menu = prev_open;
+        self.menu_commands = cmds;
+    }
+
+    fn current_entry(&self) -> Option<&VaultEntry> {
+        let vault = self.vault.as_ref()?;
+        let id = self.selected_entry_id.as_deref()?;
+        vault.find_by_id(id)
+    }
+
+    fn filtered_entries(&self) -> Vec<&VaultEntry> {
+        let Some(vault) = self.vault.as_ref() else {
+            return Vec::new();
+        };
+        vault
+            .entries
+            .iter()
+            .filter(|e| {
+                e.matches_filter(
+                    self.category,
+                    self.selected_group.as_deref(),
+                    &self.search_query,
+                )
+            })
+            .collect()
+    }
+
+    fn ensure_valid_selection(&mut self) {
+        let visible_ids: Vec<String> = self
+            .filtered_entries()
+            .into_iter()
+            .map(VaultEntry::id_hex)
+            .collect();
+        if let Some(ref cur) = self.selected_entry_id
+            && visible_ids.iter().any(|id| id == cur)
+        {
+            return;
+        }
+        self.selected_entry_id = visible_ids.into_iter().next();
+        self.reveal_password = false;
+        self.reveal_api_token = false;
+    }
+
+    fn copy_secret(&mut self, value: &str, sensitive: bool, cx: &mut Context<Self>) {
+        if value.is_empty() {
+            return;
+        }
+        self.touch_activity();
+        cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+        if sensitive {
+            let clear_secs = u64::from(self.settings.clipboard_clear_secs.max(5));
+            self.clipboard_timer = Some(ClipboardTimer {
+                secret_hash: secret_sha256(value),
+                expires_at: Instant::now() + Duration::from_secs(clear_secs),
+            });
+        }
+        self.show_toast(self.tr("Copied!").to_string());
+        cx.notify();
+    }
+
+    fn unlock_vault(&mut self, cx: &mut Context<Self>) {
+        self.touch_activity();
+        self.unlock_error = None;
+
+        if self.demo_mode {
+            let v = Vault::build_demo_vault();
+            let first = v.entries.iter().find(|e| !e.deleted).map(VaultEntry::id_hex);
+            // Demo mode never overwrites real user lock_state.json
+            self.vault = Some(v);
+            self.unlocked = true;
+            self.selected_entry_id = first;
+            self.master_input.clear();
+            self.active_field = ActiveField::None;
+            self.rebuild_menus();
+            cx.notify();
+            return;
+        }
+
+        if self.master_input.is_empty() {
+            self.unlock_error = Some(self.tr("Master password cannot be empty.").to_string());
+            cx.notify();
+            return;
+        }
+
+        let pw = self.master_input.clone();
+        // Always load if the vault file already exists; never silently overwrite!
+        let res = if self.vault_path.exists() {
+            load_vault_file(&self.vault_path, &pw)
+        } else {
+            let name = self
+                .vault_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Personal")
+                .to_string();
+            let mut v = Vault::new(name);
+            v.path = Some(self.vault_path.clone());
+            save_vault_file(&self.vault_path, &v, &pw, KdbxSaveOptions::default()).map(|()| v)
+        };
+
+        match res {
+            Ok(v) => {
+                let first = v.entries.iter().find(|e| !e.deleted).map(VaultEntry::id_hex);
+                let _ = LockState::mark_unlocked(&self.state_dir, &v.name, v.active_count());
+                self.last_known_lock_seq = LockState::load_from_dir(&self.state_dir).lock_seq;
+                self.vault = Some(v);
+                self.master_password = Some(pw);
+                self.master_input.clear();
+                self.unlocked = true;
+                self.selected_entry_id = first;
+                self.active_field = ActiveField::None;
+                self.refresh_vault_discovery_cache();
+                self.rebuild_menus();
+            }
+            Err(err) => {
+                self.unlock_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn lock_vault(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut v) = self.vault.take() {
+            v.zeroize_all();
+        }
+        if let Some(mut mp) = self.master_password.take() {
+            mp.clear();
+        }
+        self.master_input.clear();
+        self.draft.clear_secrets();
+        self.gen_preview.clear();
+        self.unlocked = false;
+        self.selected_entry_id = None;
+        self.reveal_password = false;
+        self.reveal_api_token = false;
+        self.reveal_edit_secrets = false;
+        self.modal = ActiveModal::None;
+        self.context_menu = None;
+        self.active_field = ActiveField::MasterPassword;
+        if let Some(ref ct) = self.clipboard_timer
+            && let Some(cur) = cx.read_from_clipboard()
+            && let Some(txt) = cur.text()
+            && constant_time_eq_bytes(&secret_sha256(&txt), &ct.secret_hash)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+        }
+        self.clipboard_timer = None;
+        if !self.demo_mode {
+            let _ = LockState::request_lock(&self.state_dir);
+            self.last_known_lock_seq = LockState::load_from_dir(&self.state_dir).lock_seq;
+        }
+        self.refresh_vault_discovery_cache();
+        self.rebuild_menus();
+        cx.notify();
+    }
+
+    fn persist_vault_if_writable(&mut self) {
+        if self.demo_mode {
+            return;
+        }
+        if let (Some(vault), Some(pw)) = (self.vault.as_ref(), self.master_password.as_ref()) {
+            let path = vault
+                .path
+                .clone()
+                .unwrap_or_else(|| self.vault_path.clone());
+            // Preserve loaded KDF parameters so saving never downgrades a stronger vault
+            let opts = vault.save_options.unwrap_or_default();
+            match save_vault_file(&path, vault, pw, opts) {
+                Ok(()) => {
+                    let _ = LockState::mark_unlocked(&self.state_dir, &vault.name, vault.active_count());
+                }
+                Err(err) => {
+                    let msg = self.tr_fmt("Save error: {err}", &[("{err}", &err)]);
+                    self.show_toast(msg);
+                }
+            }
+        }
+    }
+
+    fn open_new_item_modal(&mut self, cx: &mut Context<Self>) {
+        if !self.unlocked {
+            return;
+        }
+        self.touch_activity();
+        self.draft = EditDraft {
+            vault_group: self
+                .selected_group
+                .clone()
+                .unwrap_or_else(|| "Personal".to_string()),
+            password: generate_password(&self.gen_pw_opts).unwrap_or_default(),
+            kind: match self.category {
+                CategoryFilter::SshKeys => EntryKind::SshKey,
+                CategoryFilter::ApiTokens => EntryKind::ApiToken,
+                _ => EntryKind::Login,
+            },
+            ..EditDraft::default()
+        };
+        self.modal = ActiveModal::EditItem { editing_id: None };
+        self.active_field = ActiveField::EditTitle;
+        self.context_menu = None;
+        cx.notify();
+    }
+
+    fn open_edit_item_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.current_entry().cloned() else {
+            return;
+        };
+        self.touch_activity();
+        self.draft = EditDraft {
+            title: entry.title.clone(),
+            username: entry.username.clone(),
+            password: entry.password.clone(),
+            url: entry.url.clone(),
+            totp_uri: entry.totp_uri.clone(),
+            api_token: entry.api_token.clone(),
+            ssh_key_name: entry.ssh_key_name.clone(),
+            ssh_public_key: entry.ssh_public_key.clone(),
+            ssh_private_key: entry.ssh_private_key.clone(),
+            ssh_fingerprint: entry.ssh_fingerprint.clone(),
+            notes: entry.notes.clone(),
+            vault_group: entry.vault_group.clone(),
+            kind: entry.kind,
+        };
+        self.modal = ActiveModal::EditItem {
+            editing_id: Some(entry.id_hex()),
+        };
+        self.active_field = ActiveField::EditTitle;
+        self.context_menu = None;
+        cx.notify();
+    }
+
+    fn apply_draft_to_entry(draft: &EditDraft, title: String, totp_clean: SecretString, e: &mut VaultEntry) {
+        e.title = title;
+        e.username = draft.username.trim().to_string();
+        e.password = draft.password.clone();
+        e.url = draft.url.trim().to_string();
+        e.totp_uri = totp_clean;
+        e.api_token = draft.api_token.clone();
+        e.ssh_key_name = draft.ssh_key_name.clone();
+        e.ssh_public_key = draft.ssh_public_key.clone();
+        e.ssh_private_key = draft.ssh_private_key.clone();
+        e.ssh_fingerprint = draft.ssh_fingerprint.clone();
+        e.notes = draft.notes.clone();
+        e.vault_group = if draft.vault_group.trim().is_empty() {
+            "Personal".to_string()
+        } else {
+            draft.vault_group.trim().to_string()
+        };
+        e.kind = draft.kind;
+        e.modified_unix = now_unix_secs();
+    }
+
+    fn commit_edit_draft(&mut self, cx: &mut Context<Self>) {
+        let ActiveModal::EditItem { editing_id } = self.modal.clone() else {
+            return;
+        };
+        let title = self.draft.title.trim().to_string();
+        if title.is_empty() {
+            let msg = self.tr("Title is required.").to_string();
+            self.show_toast(msg);
+            cx.notify();
+            return;
+        }
+        let totp_clean = if self.draft.totp_uri.is_empty() {
+            SecretString::default()
+        } else {
+            match TotpConfig::parse(self.draft.totp_uri.expose()) {
+                Ok(cfg) => cfg.to_otpauth_uri(),
+                Err(err) => {
+                    let msg = self.tr_fmt("Invalid TOTP: {err}", &[("{err}", &err)]);
+                    self.show_toast(msg);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        let mut new_sel_id: Option<String> = None;
+        if let Some(vault) = self.vault.as_mut() {
+            if let Some(id) = editing_id {
+                if let Some(e) = vault.find_by_id_mut(&id) {
+                    Self::apply_draft_to_entry(&self.draft, title, totp_clean, e);
+                    new_sel_id = Some(id);
+                }
+            } else if let Ok(mut e) = VaultEntry::new(&title) {
+                Self::apply_draft_to_entry(&self.draft, title, totp_clean, &mut e);
+                new_sel_id = Some(e.id_hex());
+                vault.add_entry(e);
+            }
+        }
+        if let Some(id) = new_sel_id {
+            self.selected_entry_id = Some(id);
+        }
+        self.close_modal();
+        self.persist_vault_if_writable();
+        self.rebuild_menus();
+        cx.notify();
+    }
+
+    fn export_selected_ssh_key(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.current_entry().cloned() else {
+            return;
+        };
+        if entry.ssh_private_key.is_empty() || entry.ssh_public_key.is_empty() {
+            return;
+        }
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/boot/home"));
+        let ssh_dir = home.join(".ssh");
+        let name = if entry.ssh_key_name.is_empty() {
+            "id_ed25519_renku"
+        } else {
+            entry.ssh_key_name.trim_end_matches(".pub")
+        };
+        let pair = SshKeyPair {
+            comment: entry.username,
+            public_key_openssh: entry.ssh_public_key,
+            private_key_pem: entry.ssh_private_key,
+            fingerprint_sha256: entry.ssh_fingerprint,
+        };
+        match export_keypair_to_ssh_dir(&ssh_dir, name, &pair) {
+            Ok(_) => self.show_toast(self.tr("Exported to ~/.ssh").to_string()),
+            Err(err) => {
+                let msg = self.tr_fmt("SSH export error: {err}", &[("{err}", &err)]);
+                self.show_toast(msg);
+            }
+        }
+        cx.notify();
+    }
+
+    fn dispatch_cmd(&mut self, cmd: PwCmd, cx: &mut Context<Self>) {
+        self.menu_state.close();
+        self.context_menu = None;
+        self.touch_activity();
+        match cmd {
+            PwCmd::NewItem => self.open_new_item_modal(cx),
+            PwCmd::SaveVault => {
+                self.persist_vault_if_writable();
+                let msg = self.tr("Vault saved.").to_string();
+                self.show_toast(msg);
+                cx.notify();
+            }
+            PwCmd::ExportSsh => self.export_selected_ssh_key(cx),
+            PwCmd::LockVault => self.lock_vault(cx),
+            PwCmd::Quit => {
+                self.lock_vault(cx);
+                cx.quit();
+            }
+            PwCmd::CopyUser => {
+                if let Some(u) = self.current_entry().map(|e| e.username.clone()) {
+                    self.copy_secret(&u, false, cx);
+                }
+            }
+            PwCmd::CopyPass => {
+                if let Some(p) = self.current_entry().map(|e| e.password.clone()) {
+                    self.copy_secret(p.expose(), true, cx);
+                }
+            }
+            PwCmd::CopyTotp => {
+                if let Some(code) = self
+                    .current_entry()
+                    .and_then(VaultEntry::parsed_totp)
+                    .and_then(|c| c.generate_at(self.now_unix).ok())
+                {
+                    let raw = Zeroizing::new(code.raw);
+                    self.copy_secret(&raw, true, cx);
+                }
+            }
+            PwCmd::CopyUrl => {
+                if let Some(u) = self.current_entry().map(|e| e.url.clone()) {
+                    self.copy_secret(&u, false, cx);
+                }
+            }
+            PwCmd::CopyApiToken => {
+                if let Some(tok) = self.current_entry().map(|e| e.api_token.clone()) {
+                    self.copy_secret(tok.expose(), true, cx);
+                }
+            }
+            PwCmd::CopySshPub => {
+                if let Some(s) = self.current_entry().map(|e| {
+                    if !e.ssh_public_key.is_empty() {
+                        e.ssh_public_key.clone()
+                    } else {
+                        e.ssh_key_name.clone()
+                    }
+                }) {
+                    self.copy_secret(&s, false, cx);
+                }
+            }
+            PwCmd::EditSelected => self.open_edit_item_modal(cx),
+            PwCmd::DeleteOrRestore => {
+                if let Some(id) = self.selected_entry_id.clone() {
+                    let is_del = self.category == CategoryFilter::RecentlyDeleted;
+                    if let Some(vault) = self.vault.as_mut() {
+                        if is_del {
+                            vault.restore(&id);
+                        } else {
+                            vault.soft_delete(&id);
+                        }
+                    }
+                    self.persist_vault_if_writable();
+                    self.ensure_valid_selection();
+                    self.rebuild_menus();
+                    cx.notify();
+                }
+            }
+            PwCmd::PurgeSelected => {
+                if let Some(id) = self.selected_entry_id.clone() {
+                    if let Some(vault) = self.vault.as_mut() {
+                        if let Some(e) = vault.find_by_id_mut(&id) {
+                            e.zeroize_secrets();
+                        }
+                        vault.purge_deleted(&id);
+                    }
+                    self.persist_vault_if_writable();
+                    self.ensure_valid_selection();
+                    self.rebuild_menus();
+                    cx.notify();
+                }
+            }
+            PwCmd::OpenAudit => {
+                if self.unlocked {
+                    self.modal = ActiveModal::Audit;
+                    cx.notify();
+                }
+            }
+            PwCmd::OpenGenerator => {
+                self.regenerate_preview();
+                self.modal = ActiveModal::Generator;
+                cx.notify();
+            }
+            PwCmd::FilterAll => self.set_category(CategoryFilter::All, cx),
+            PwCmd::FilterTotp => self.set_category(CategoryFilter::Totp, cx),
+            PwCmd::FilterSsh => self.set_category(CategoryFilter::SshKeys, cx),
+            PwCmd::FilterApi => self.set_category(CategoryFilter::ApiTokens, cx),
+            PwCmd::FilterDeleted => self.set_category(CategoryFilter::RecentlyDeleted, cx),
+        }
+    }
+
+    fn set_category(&mut self, cat: CategoryFilter, cx: &mut Context<Self>) {
+        self.category = cat;
+        if cat == CategoryFilter::RecentlyDeleted {
+            self.selected_group = None;
+        }
+        self.ensure_valid_selection();
+        self.rebuild_menus();
+        cx.notify();
+    }
+
+    fn regenerate_preview(&mut self) {
+        let next = if self.gen_passphrase_mode {
+            generate_passphrase(&self.gen_phrase_opts)
+        } else {
+            generate_password(&self.gen_pw_opts)
+        };
+        if let Ok(pw) = next {
+            self.gen_preview = pw;
+        }
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.touch_activity();
+        let mods = &event.keystroke.modifiers;
+        // On Haiku, B_COMMAND_KEY (Alt) sets `platform = true`, while B_OPTION_KEY
+        // (AltGr, needed on AZERTY for @#{}[]~|\€) sets `alt = true, platform = false`.
+        #[cfg(target_os = "haiku")]
+        let cmd_mod = mods.platform || mods.control;
+        #[cfg(not(target_os = "haiku"))]
+        let cmd_mod = mods.alt || mods.control || mods.platform;
+        let key = event.keystroke.key.as_str();
+        let in_modal = self.modal != ActiveModal::None;
+
+        if key == "escape" {
+            if self.menu_state.open_menu.is_some() {
+                self.menu_state.close();
+            } else if self.context_menu.is_some() {
+                self.context_menu = None;
+            } else if in_modal {
+                self.close_modal();
+            } else if !self.search_query.is_empty() {
+                self.search_query.clear();
+                self.ensure_valid_selection();
+            }
+            cx.notify();
+            return;
+        }
+
+        if cmd_mod {
+            match key {
+                "q" => self.dispatch_cmd(PwCmd::Quit, cx),
+                "l" if self.unlocked => self.dispatch_cmd(PwCmd::LockVault, cx),
+                "v" => {
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(text) = item.text()
+                    {
+                        let zero_text = Zeroizing::new(text);
+                        self.insert_into_active_field(&zero_text);
+                        cx.notify();
+                    }
+                }
+                "n" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::NewItem, cx),
+                "g" if !in_modal => self.dispatch_cmd(PwCmd::OpenGenerator, cx),
+                "s" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::SaveVault, cx),
+                "e" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::EditSelected, cx),
+                "c" if self.unlocked && !in_modal && self.active_field == ActiveField::None => {
+                    self.dispatch_cmd(PwCmd::CopyPass, cx);
+                }
+                "t" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::CopyTotp, cx),
+                "f" if self.unlocked && !in_modal => {
+                    self.active_field = ActiveField::Search;
+                    cx.notify();
+                }
+                "1" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::FilterAll, cx),
+                "2" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::FilterTotp, cx),
+                "3" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::FilterSsh, cx),
+                "4" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::FilterApi, cx),
+                _ => {}
+            }
+            // Never allow command chords to fall through and bleed characters into inputs!
+            return;
+        }
+
+        if key == "tab" && matches!(self.modal, ActiveModal::EditItem { .. }) {
+            const EDIT_FIELDS: [ActiveField; 7] = [
+                ActiveField::EditTitle,
+                ActiveField::EditUser,
+                ActiveField::EditPassword,
+                ActiveField::EditUrl,
+                ActiveField::EditTotp,
+                ActiveField::EditApiToken,
+                ActiveField::EditNotes,
+            ];
+            let cur = EDIT_FIELDS
+                .iter()
+                .position(|&f| f == self.active_field)
+                .unwrap_or(0);
+            let next = if mods.shift {
+                (cur + EDIT_FIELDS.len() - 1) % EDIT_FIELDS.len()
+            } else {
+                (cur + 1) % EDIT_FIELDS.len()
+            };
+            self.active_field = EDIT_FIELDS[next];
+            cx.notify();
+            return;
+        }
+
+        if key == "enter" || key == "return" {
+            match self.active_field {
+                ActiveField::MasterPassword => {
+                    self.unlock_vault(cx);
+                    return;
+                }
+                ActiveField::EditTitle
+                | ActiveField::EditUser
+                | ActiveField::EditPassword
+                | ActiveField::EditUrl
+                | ActiveField::EditTotp
+                | ActiveField::EditApiToken => {
+                    self.commit_edit_draft(cx);
+                    return;
+                }
+                ActiveField::EditNotes => {
+                    self.insert_into_active_field("\n");
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if key == "backspace" {
+            self.backspace_active_field();
+            if self.active_field == ActiveField::Search {
+                self.ensure_valid_selection();
+            }
+            cx.notify();
+            return;
+        }
+
+        if self.active_field == ActiveField::None
+            && self.unlocked
+            && !in_modal
+            && (key == "up" || key == "down")
+        {
+            let ids: Vec<String> = self
+                .filtered_entries()
+                .into_iter()
+                .map(VaultEntry::id_hex)
+                .collect();
+            if !ids.is_empty() {
+                let cur_idx = self
+                    .selected_entry_id
+                    .as_deref()
+                    .and_then(|id| ids.iter().position(|x| x == id))
+                    .unwrap_or(0);
+                let next_idx = if key == "down" {
+                    (cur_idx + 1).min(ids.len() - 1)
+                } else {
+                    cur_idx.saturating_sub(1)
+                };
+                self.selected_entry_id = Some(ids[next_idx].clone());
+                self.reveal_password = false;
+                self.reveal_api_token = false;
+                self.rebuild_menus();
+                cx.notify();
+            }
+            return;
+        }
+
+        if !mods.control
+            && !mods.platform
+            && let Some(ch) = event.keystroke.key_char.as_deref()
+            && !ch.is_empty()
+            && !ch.chars().any(char::is_control)
+        {
+            self.insert_into_active_field(ch);
+            if self.active_field == ActiveField::Search {
+                self.ensure_valid_selection();
+            }
+            cx.notify();
+        }
+    }
+
+    fn insert_into_active_field(&mut self, text: &str) {
+        let mut clean = Zeroizing::new(String::with_capacity(text.len()));
+        for c in text.chars() {
+            if !c.is_control() || (c == '\n' && self.active_field == ActiveField::EditNotes) {
+                clean.push(c);
+            }
+        }
+        match self.active_field {
+            ActiveField::None => {}
+            ActiveField::Search => self.search_query.push_str(&clean),
+            ActiveField::MasterPassword => self.master_input.push_str(&clean),
+            ActiveField::EditTitle => self.draft.title.push_str(&clean),
+            ActiveField::EditUser => self.draft.username.push_str(&clean),
+            ActiveField::EditPassword => self.draft.password.push_str(&clean),
+            ActiveField::EditUrl => self.draft.url.push_str(&clean),
+            ActiveField::EditTotp => self.draft.totp_uri.push_str(&clean),
+            ActiveField::EditApiToken => self.draft.api_token.push_str(&clean),
+            ActiveField::EditNotes => self.draft.notes.push_str(&clean),
+        }
+    }
+
+    fn backspace_active_field(&mut self) {
+        match self.active_field {
+            ActiveField::None => {}
+            ActiveField::Search => {
+                self.search_query.pop();
+            }
+            ActiveField::MasterPassword => {
+                self.master_input.pop();
+            }
+            ActiveField::EditTitle => {
+                self.draft.title.pop();
+            }
+            ActiveField::EditUser => {
+                self.draft.username.pop();
+            }
+            ActiveField::EditPassword => {
+                self.draft.password.pop();
+            }
+            ActiveField::EditUrl => {
+                self.draft.url.pop();
+            }
+            ActiveField::EditTotp => {
+                self.draft.totp_uri.pop();
+            }
+            ActiveField::EditApiToken => {
+                self.draft.api_token.pop();
+            }
+            ActiveField::EditNotes => {
+                self.draft.notes.pop();
+            }
+        }
+    }
+}
+
+impl Focusable for PasswordsView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for PasswordsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for evicted in drain_evicted_aa_images() {
+            let _ = window.drop_image(evicted);
+        }
+
+        let dark = self.is_dark();
+        // Derive chrome, surfaces, text, and selection tones from HaikuTheme ui_colors
+        let bg_chrome = self.theme.panel_bg;
+        let bg_toolbar = lerp_color(self.theme.panel_bg, self.theme.doc_bg, 0.45);
+        let bg_sidebar = lerp_color(self.theme.panel_bg, self.theme.doc_bg, 0.28);
+        let bg_list = self.theme.doc_bg;
+        let bg_inspector = lerp_color(self.theme.panel_bg, self.theme.doc_bg, if dark { 0.12 } else { 0.55 });
+        let bg_card = if dark {
+            lerp_color(self.theme.panel_bg, self.theme.doc_bg, 0.35)
+        } else {
+            self.theme.doc_bg
+        };
+        let border = self.theme.control_border;
+        let hairline = lerp_color(border, bg_card, 0.48);
+        let fg = self.theme.panel_text;
+        let muted = lerp_color(fg, bg_card, 0.45);
+        let accent_blue = self.theme.control_highlight;
+        let sel_bg = lerp_color(self.theme.list_selected_bg, accent_blue, if dark { 0.28 } else { 0.14 });
+        let sel_border = lerp_color(accent_blue, bg_card, 0.45);
+
+        let font_sz = self.theme.plain_font_size.clamp(12.0, 24.0);
+        let ui_scale = (font_sz / 12.0).clamp(1.0, 2.0);
+        let s = |v: f32| (v * ui_scale).round();
+        let small_sz = (font_sz * 0.88).round();
+        let title_sz = (font_sz * 1.42).round();
+
+        // 1. Native Haiku Menu Bar (`File | Edit | Vault | View`)
+        let entity = cx.entity().clone();
+        let entity_h = entity.clone();
+        let entity_s = entity.clone();
+        let menu_bar = renku_menu_bar_interactive(
+            &self.theme,
+            &self.menu_state,
+            move |idx, _ev, _w, cx| {
+                entity.update(cx, |v, cx| {
+                    v.menu_state.toggle(idx);
+                    cx.notify();
+                });
+            },
+            move |idx, _w, cx| {
+                entity_h.update(cx, |v, cx| {
+                    if v.menu_state.open_menu.is_some() && v.menu_state.open_menu != Some(idx) {
+                        v.menu_state.open_menu = Some(idx);
+                        cx.notify();
+                    }
+                });
+            },
+            move |m_idx, i_idx, _ev, _w, cx| {
+                entity_s.update(cx, |v, cx| {
+                    if let Some(Some(cmd)) = v
+                        .menu_commands
+                        .get(m_idx)
+                        .and_then(|m| m.get(i_idx))
+                        .copied()
+                    {
+                        v.dispatch_cmd(cmd, cx);
+                    }
+                });
+            },
+        );
+
+        // 2. Icon-free Top Toolbar
+        let search_focused = self.active_field == ActiveField::Search;
+        let search_text = if self.search_query.is_empty() {
+            self.tr("Search passwords…").to_string()
+        } else {
+            self.search_query.clone()
+        };
+        let search_box = div()
+            .id("pw-search-box")
+            .w(px(s(236.0)))
+            .h(px(s(28.0)))
+            .px(px(s(9.0)))
+            .rounded(px(6.0))
+            .bg(rgb(bg_card))
+            .border_1()
+            .border_color(rgb(if search_focused { accent_blue } else { border }))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.active_field = ActiveField::Search;
+                    cx.notify();
+                }),
+            )
+            .child(
+                img(pw_icon_image(PwIcon::Search, s(14.0) as u32, muted))
+                    .w(px(s(14.0)))
+                    .h(px(s(14.0))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_size(px(font_sz))
+                    .text_color(rgb(if self.search_query.is_empty() {
+                        muted
+                    } else {
+                        fg
+                    }))
+                    .child(search_text),
+            );
+
+        let status_pill_bg = if self.unlocked {
+            if dark { 0x1E3B2B } else { 0xE2F6EA }
+        } else if dark {
+            0x3E2E1D
+        } else {
+            0xFDF1E0
+        };
+        let status_pill_fg = if self.unlocked {
+            if dark { 0x62D992 } else { 0x1B7F46 }
+        } else if dark {
+            0xF0B25A
+        } else {
+            0x9A5B13
+        };
+        let status_dot = if self.unlocked { 0x22A85B } else { 0xD9822B };
+
+        let toolbar = div()
+            .h(px(s(44.0)))
+            .px(px(s(12.0)))
+            .bg(rgb(bg_toolbar))
+            .border_b_1()
+            .border_color(rgb(border))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(search_box)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s(8.0)))
+                    .child(
+                        div()
+                            .id("pw-btn-new")
+                            .h(px(s(28.0)))
+                            .px(px(s(12.0)))
+                            .rounded(px(6.0))
+                            .bg(rgb(if self.unlocked { accent_blue } else { border }))
+                            .flex()
+                            .items_center()
+                            .text_size(px(font_sz))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    this.dispatch_cmd(PwCmd::NewItem, cx);
+                                }),
+                            )
+                            .child(self.tr("+ New Item").to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("pw-btn-gen")
+                            .h(px(s(28.0)))
+                            .px(px(s(11.0)))
+                            .rounded(px(6.0))
+                            .bg(rgb(bg_card))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .flex()
+                            .items_center()
+                            .text_size(px(font_sz))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(fg))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    this.dispatch_cmd(PwCmd::OpenGenerator, cx);
+                                }),
+                            )
+                            .child(self.tr("Generate").to_string()),
+                    )
+                    .child(
+                        div()
+                            .h(px(s(26.0)))
+                            .px(px(s(10.0)))
+                            .rounded(px(s(13.0)))
+                            .bg(rgb(status_pill_bg))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(status_dot)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(status_pill_fg))
+                                    .child(if self.unlocked {
+                                        self.tr("Unlocked").to_string()
+                                    } else {
+                                        self.tr("Locked").to_string()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("pw-btn-lock")
+                            .h(px(s(28.0)))
+                            .px(px(s(11.0)))
+                            .rounded(px(6.0))
+                            .bg(rgb(bg_card))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .flex()
+                            .items_center()
+                            .text_size(px(font_sz))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(if self.unlocked { fg } else { muted }))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    if this.unlocked {
+                                        this.dispatch_cmd(PwCmd::LockVault, cx);
+                                    }
+                                }),
+                            )
+                            .child(self.tr("Lock").to_string()),
+                    ),
+            );
+
+        // 3. Three-Pane Body
+        let sidebar = self.render_sidebar(
+            bg_sidebar, bg_card, border, hairline, fg, muted, sel_bg, sel_border, font_sz,
+            small_sz, ui_scale, cx,
+        );
+        let middle = self.render_entry_list(
+            bg_list, border, hairline, fg, muted, sel_bg, font_sz, small_sz, ui_scale, cx,
+        );
+        let inspector = self.render_inspector(
+            bg_inspector,
+            bg_card,
+            border,
+            hairline,
+            fg,
+            muted,
+            accent_blue,
+            font_sz,
+            small_sz,
+            title_sz,
+            ui_scale,
+            dark,
+            cx,
+        );
+
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .child(sidebar)
+            .child(middle)
+            .child(inspector);
+
+        // 4. Beveled Bottom Status Bar
+        let vault_filename = self
+            .vault
+            .as_ref()
+            .and_then(|v| v.path.as_ref())
+            .or(Some(&self.vault_path))
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Personal.kdbx")
+            .to_string();
+        let lock_mins = self.settings.auto_lock_minutes.to_string();
+        let left_status = format!(
+            "{}  ·  {}",
+            vault_filename,
+            self.tr_fmt("Auto-lock in {n} min", &[("{n}", &lock_mins)])
+        );
+        let item_count = self.vault.as_ref().map_or(0, Vault::active_count);
+        let item_word = if item_count == 1 {
+            self.tr("item")
+        } else {
+            self.tr("items")
+        };
+        let clip_status = if let Some((ref msg, _)) = self.toast_msg {
+            msg.clone()
+        } else if let Some(ref ct) = self.clipboard_timer {
+            let rem = ct
+                .expires_at
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                .to_string();
+            self.tr_fmt("Clipboard clears in {n}s", &[("{n}", &rem)])
+        } else {
+            let secs = self.settings.clipboard_clear_secs.to_string();
+            self.tr_fmt("Clipboard clears in {n}s", &[("{n}", &secs)])
+        };
+        let right_status = format!("{item_count} {item_word}  ·  {clip_status}");
+
+        let status_bar = div()
+            .h(px(s(26.0)))
+            .px(px(s(12.0)))
+            .bg(rgb(bg_chrome))
+            .border_t_1()
+            .border_color(rgb(border))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(small_sz))
+                    .text_color(rgb(muted))
+                    .child(left_status),
+            )
+            .child(
+                div()
+                    .text_size(px(small_sz))
+                    .text_color(rgb(muted))
+                    .child(right_status),
+            );
+
+        let mut root = div()
+            .relative()
+            .size_full()
+            .bg(rgb(bg_chrome))
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(menu_bar)
+            .child(toolbar)
+            .child(body)
+            .child(status_bar);
+
+        // Modal overlays (Generator / Audit / New-Edit Item)
+        if self.modal != ActiveModal::None {
+            root = root.child(self.render_modal(
+                bg_card, border, hairline, fg, muted, accent_blue, font_sz, small_sz, ui_scale,
+                dark, cx,
+            ));
+        }
+
+        // Right-click context menu overlay (clamped to viewport bounds)
+        if let Some(ref cm) = self.context_menu {
+            let entry_id = cm.entry_id.clone();
+            let vp = window.viewport_size();
+            let menu_w = s(210.0);
+            let menu_h = s(210.0);
+            let cm_x = cm.x.clamp(8.0, (f32::from(vp.width) - menu_w - 8.0).max(8.0));
+            let cm_y = cm.y.clamp(8.0, (f32::from(vp.height) - menu_h - 8.0).max(8.0));
+            let is_del = self.category == CategoryFilter::RecentlyDeleted;
+            let has_totp = self
+                .vault
+                .as_ref()
+                .and_then(|v| v.find_by_id(&entry_id))
+                .is_some_and(VaultEntry::has_totp);
+            let mut ctx_items = vec![
+                MenuItem::action(self.tr("Copy Username")),
+                MenuItem::action(self.tr("Copy Password")),
+                MenuItem::action(self.tr("Copy Verification Code")).with_enabled(has_totp),
+                MenuItem::Separator,
+                MenuItem::action(self.tr("Edit Item…")),
+                MenuItem::action(if is_del {
+                    self.tr("Restore Item")
+                } else {
+                    self.tr("Delete Item")
+                }),
+            ];
+            if is_del {
+                ctx_items.push(MenuItem::action(self.tr("Purge Permanently")));
+            }
+            let ctx_ent = cx.entity().clone();
+            let dismiss_ent = cx.entity().clone();
+            root = root
+                .child(
+                    div()
+                        .id("pw-ctx-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            dismiss_ent.update(cx, |v, cx| {
+                                v.context_menu = None;
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    div().absolute().left(px(cm_x)).top(px(cm_y)).child(
+                        renku_popup_menu_items(
+                            &self.theme,
+                            &ctx_items,
+                            None,
+                            menu_w,
+                            move |idx, _, _, cx| {
+                                ctx_ent.update(cx, |v, cx| {
+                                    v.selected_entry_id = Some(entry_id.clone());
+                                    match idx {
+                                        0 => v.dispatch_cmd(PwCmd::CopyUser, cx),
+                                        1 => v.dispatch_cmd(PwCmd::CopyPass, cx),
+                                        2 => v.dispatch_cmd(PwCmd::CopyTotp, cx),
+                                        4 => v.dispatch_cmd(PwCmd::EditSelected, cx),
+                                        5 => v.dispatch_cmd(PwCmd::DeleteOrRestore, cx),
+                                        6 if is_del => v.dispatch_cmd(PwCmd::PurgeSelected, cx),
+                                        _ => {
+                                            v.context_menu = None;
+                                            cx.notify();
+                                        }
+                                    }
+                                });
+                            },
+                        ),
+                    ),
+                );
+        }
+
+        // Menu bar backdrop (must be last child so dropdowns dismiss cleanly)
+        if let Some(bd) = renku_menu_bar_backdrop(
+            &self.theme,
+            self.menu_state.open_menu.is_some(),
+            {
+                let dismiss = cx.entity().clone();
+                move |_ev, _w, cx| {
+                    dismiss.update(cx, |v, cx| {
+                        v.menu_state.close();
+                        cx.notify();
+                    });
+                }
+            },
+        ) {
+            root = root.child(bd);
+        }
+
+        root
+    }
+}
+
+impl PasswordsView {
+    #[allow(clippy::too_many_arguments)]
+    fn render_sidebar(
+        &self,
+        bg_sidebar: u32,
+        bg_card: u32,
+        border: u32,
+        hairline: u32,
+        fg: u32,
+        muted: u32,
+        sel_bg: u32,
+        sel_border: u32,
+        font_sz: f32,
+        small_sz: f32,
+        ui_scale: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let s = |v: f32| (v * ui_scale).round();
+        let all_n = self.vault.as_ref().map_or(0, Vault::active_count);
+        let totp_n = self.vault.as_ref().map_or(0, Vault::totp_count);
+        let ssh_n = self.vault.as_ref().map_or(0, Vault::ssh_count);
+        let api_n = self.vault.as_ref().map_or(0, Vault::api_token_count);
+        let del_n = self.vault.as_ref().map_or(0, Vault::deleted_count);
+
+        let tile = |id: &'static str,
+                    icon: PwIcon,
+                    label: String,
+                    count: usize,
+                    cat: CategoryFilter,
+                    cx: &mut Context<Self>| {
+            let active = self.category == cat && self.selected_group.is_none();
+            div()
+                .id(id)
+                .flex_1()
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(rgb(if active { sel_bg } else { bg_card }))
+                .border_1()
+                .border_color(rgb(if active { sel_border } else { hairline }))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _w, cx| {
+                        this.selected_group = None;
+                        this.set_category(cat, cx);
+                    }),
+                )
+                .child(img(pw_icon_image(icon, 26, fg)).w(px(26.0)).h(px(26.0)))
+                .child(
+                    div()
+                        .text_size(px(font_sz))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(fg))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(small_sz))
+                        .text_color(rgb(muted))
+                        .child(count.to_string()),
+                )
+        };
+
+        let row1 = div()
+            .flex()
+            .gap(px(8.0))
+            .child(tile(
+                "cat-all",
+                PwIcon::CategoryAll,
+                self.tr("All").to_string(),
+                all_n,
+                CategoryFilter::All,
+                cx,
+            ))
+            .child(tile(
+                "cat-totp",
+                PwIcon::CategoryTotp,
+                self.tr("2FA Codes").to_string(),
+                totp_n,
+                CategoryFilter::Totp,
+                cx,
+            ));
+        let row2 = div()
+            .flex()
+            .gap(px(8.0))
+            .child(tile(
+                "cat-ssh",
+                PwIcon::CategorySsh,
+                self.tr("SSH Keys").to_string(),
+                ssh_n,
+                CategoryFilter::SshKeys,
+                cx,
+            ))
+            .child(tile(
+                "cat-api",
+                PwIcon::CategoryApi,
+                self.tr("API Tokens").to_string(),
+                api_n,
+                CategoryFilter::ApiTokens,
+                cx,
+            ));
+
+        let groups: Vec<(String, usize)> = self
+            .vault
+            .as_ref()
+            .map(|v| {
+                v.groups
+                    .iter()
+                    .map(|g| (g.clone(), v.group_count(g)))
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                vec![
+                    ("Personal".to_string(), 0),
+                    ("Work".to_string(), 0),
+                    ("RenkuOS Infra".to_string(), 0),
+                ]
+            });
+
+        let mut vault_list = div().flex().flex_col().gap(px(2.0)).child(
+            div()
+                .px(px(6.0))
+                .pb(px(4.0))
+                .text_size(px((small_sz * 0.92).round()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(muted))
+                .child(self.tr("VAULTS").to_string()),
+        );
+        for (idx, (gname, gcount)) in groups.into_iter().enumerate() {
+            let active = self.selected_group.as_deref() == Some(gname.as_str())
+                && self.category != CategoryFilter::RecentlyDeleted;
+            let click_name = gname.clone();
+            vault_list = vault_list.child(
+                div()
+                    .id(SharedString::from(format!("vault-grp-{idx}")))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(rgb(if active { sel_bg } else { bg_sidebar }))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _w, cx| {
+                            this.category = CategoryFilter::All;
+                            this.selected_group = Some(click_name.clone());
+                            this.ensure_valid_selection();
+                            this.rebuild_menus();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                img(pw_icon_image(PwIcon::BeosFolder, 18, fg))
+                                    .w(px(18.0))
+                                    .h(px(18.0)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(font_sz))
+                                    .text_color(rgb(fg))
+                                    .child(gname),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(small_sz))
+                            .text_color(rgb(muted))
+                            .child(gcount.to_string()),
+                    ),
+            );
+        }
+
+        let del_active = self.category == CategoryFilter::RecentlyDeleted;
+        let deleted_row = div()
+            .id("cat-deleted")
+            .px(px(8.0))
+            .py(px(7.0))
+            .rounded(px(7.0))
+            .bg(rgb(if del_active { sel_bg } else { bg_sidebar }))
+            .flex()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.set_category(CategoryFilter::RecentlyDeleted, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        img(pw_icon_image(PwIcon::Trash, 16, muted))
+                            .w(px(16.0))
+                            .h(px(16.0)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(font_sz))
+                            .text_color(rgb(fg))
+                            .child(self.tr("Recently Deleted").to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(small_sz))
+                    .text_color(rgb(muted))
+                    .child(del_n.to_string()),
+            );
+
+        div()
+            .w(px(s(222.0)))
+            .flex_shrink_0()
+            .bg(rgb(bg_sidebar))
+            .border_r_1()
+            .border_color(rgb(border))
+            .p(px(s(10.0)))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(14.0)))
+                    .child(div().flex().flex_col().gap(px(s(8.0))).child(row1).child(row2))
+                    .child(vault_list),
+            )
+            .child(
+                div()
+                    .pt(px(s(8.0)))
+                    .border_t_1()
+                    .border_color(rgb(hairline))
+                    .child(deleted_row),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_entry_list(
+        &self,
+        bg_list: u32,
+        border: u32,
+        hairline: u32,
+        fg: u32,
+        muted: u32,
+        sel_bg: u32,
+        font_sz: f32,
+        small_sz: f32,
+        ui_scale: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let s = |v: f32| (v * ui_scale).round();
+        let entries: Vec<(String, String, String, ServiceBrand)> = self
+            .filtered_entries()
+            .into_iter()
+            .map(|e| {
+                let brand = ServiceBrand::classify(
+                    &e.title,
+                    &e.url,
+                    e.has_ssh_key() && e.kind == EntryKind::SshKey,
+                    e.is_api_token() && e.kind == EntryKind::ApiToken,
+                );
+                (e.id_hex(), e.title.clone(), e.subtitle().to_string(), brand)
+            })
+            .collect();
+
+        let mut list = div()
+            .id("pw-entry-list")
+            .w(px(s(252.0)))
+            .min_h_0()
+            .flex_shrink_0()
+            .bg(rgb(bg_list))
+            .border_r_1()
+            .border_color(rgb(border))
+            .p(px(s(8.0)))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .overflow_y_scroll();
+
+        if !self.unlocked {
+            list = list.child(
+                div()
+                    .p(px(16.0))
+                    .text_size(px(small_sz))
+                    .text_color(rgb(muted))
+                    .child(self.tr("Locked").to_string()),
+            );
+            return list;
+        }
+
+        if entries.is_empty() {
+            list = list.child(
+                div()
+                    .p(px(16.0))
+                    .text_size(px(small_sz))
+                    .text_color(rgb(muted))
+                    .child(self.tr("No items match your filter.").to_string()),
+            );
+            return list;
+        }
+
+        for (idx, (id, title, subtitle, brand)) in entries.into_iter().enumerate() {
+            let selected = self.selected_entry_id.as_deref() == Some(id.as_str());
+            let click_id = id.clone();
+            let ctx_id = id.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("pw-entry-{idx}")))
+                    .px(px(10.0))
+                    .py(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(if selected { sel_bg } else { bg_list }))
+                    .border_b_1()
+                    .border_color(rgb(if selected { sel_bg } else { hairline }))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _w, cx| {
+                            this.selected_entry_id = Some(click_id.clone());
+                            this.reveal_password = false;
+                            this.reveal_api_token = false;
+                            this.active_field = ActiveField::None;
+                            this.context_menu = None;
+                            this.rebuild_menus();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            let x = f32::from(ev.position.x);
+                            let y = f32::from(ev.position.y);
+                            if x.is_finite() && y.is_finite() {
+                                this.selected_entry_id = Some(ctx_id.clone());
+                                this.context_menu = Some(ContextMenuState {
+                                    entry_id: ctx_id.clone(),
+                                    x,
+                                    y,
+                                });
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        img(pw_icon_image(PwIcon::ServiceBadge { brand }, 32, fg))
+                            .w(px(32.0))
+                            .h(px(32.0))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .text_size(px(font_sz))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(fg))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(muted))
+                                    .child(subtitle),
+                            ),
+                    ),
+            );
+        }
+
+        list
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_inspector(
+        &self,
+        bg_inspector: u32,
+        bg_card: u32,
+        border: u32,
+        hairline: u32,
+        fg: u32,
+        muted: u32,
+        accent_blue: u32,
+        font_sz: f32,
+        small_sz: f32,
+        title_sz: f32,
+        ui_scale: f32,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let s = |v: f32| (v * ui_scale).round();
+        if !self.unlocked {
+            return self.render_unlock_pane(
+                bg_inspector, bg_card, border, fg, muted, accent_blue, font_sz, small_sz, title_sz,
+                ui_scale, dark, cx,
+            );
+        }
+
+        let Some(entry) = self.current_entry().cloned() else {
+            return div()
+                .id("pw-inspector-pane")
+                .flex_1()
+                .min_h_0()
+                .bg(rgb(bg_inspector))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(px(font_sz))
+                        .text_color(rgb(muted))
+                        .child(self.tr("Select an item to view details.").to_string()),
+                );
+        };
+
+        let brand = ServiceBrand::classify(
+            &entry.title,
+            &entry.url,
+            entry.has_ssh_key() && entry.kind == EntryKind::SshKey,
+            entry.is_api_token() && entry.kind == EntryKind::ApiToken,
+        );
+        let domain = entry.domain_display();
+        let age = format_relative_age(entry.modified_unix, self.now_unix, &self.catalog);
+        let meta_line = if domain.is_empty() {
+            format!("{} {age}", self.tr("Updated"))
+        } else {
+            format!("{domain} · {} {age}", self.tr("Updated"))
+        };
+
+        let mut header_actions = div().flex().items_center().gap(px(s(8.0)));
+        if self.category == CategoryFilter::RecentlyDeleted {
+            header_actions = header_actions
+                .child(
+                    div()
+                        .id("pw-btn-restore")
+                        .h(px(s(28.0)))
+                        .px(px(s(12.0)))
+                        .rounded(px(6.0))
+                        .bg(rgb(accent_blue))
+                        .flex()
+                        .items_center()
+                        .text_size(px(font_sz))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xFFFFFF))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.dispatch_cmd(PwCmd::DeleteOrRestore, cx);
+                            }),
+                        )
+                        .child(self.tr("Restore Item").to_string()),
+                )
+                .child(
+                    div()
+                        .id("pw-btn-purge")
+                        .h(px(s(28.0)))
+                        .px(px(s(12.0)))
+                        .rounded(px(6.0))
+                        .bg(rgb(bg_card))
+                        .border_1()
+                        .border_color(rgb(border))
+                        .flex()
+                        .items_center()
+                        .text_size(px(font_sz))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(if dark { 0xFF8585 } else { 0xB42318 }))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.dispatch_cmd(PwCmd::PurgeSelected, cx);
+                            }),
+                        )
+                        .child(self.tr("Purge Permanently").to_string()),
+                );
+        } else {
+            header_actions = header_actions.child(
+                div()
+                    .id("pw-btn-edit")
+                    .h(px(s(28.0)))
+                    .px(px(s(14.0)))
+                    .rounded(px(6.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .items_center()
+                    .text_size(px(font_sz))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(fg))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _w, cx| {
+                            this.dispatch_cmd(PwCmd::EditSelected, cx);
+                        }),
+                    )
+                    .child(self.tr("Edit…").to_string()),
+            );
+        }
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s(12.0)))
+                    .child(
+                        img(pw_icon_image(PwIcon::ServiceBadge { brand }, s(44.0) as u32, fg))
+                            .w(px(s(44.0)))
+                            .h(px(s(44.0))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(title_sz))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(fg))
+                                    .child(entry.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(muted))
+                                    .child(meta_line),
+                            ),
+                    ),
+            )
+            .child(header_actions);
+
+        // Command-dispatched Copy button: never captures plaintext secrets in render closures!
+        let copy_cmd_btn = |id: &'static str, label: String, cmd: PwCmd, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .h(px(s(26.0)))
+                .px(px(s(11.0)))
+                .rounded(px(6.0))
+                .bg(rgb(lerp_color(bg_card, border, 0.22)))
+                .border_1()
+                .border_color(rgb(border))
+                .flex()
+                .items_center()
+                .text_size(px(small_sz))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(fg))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _w, cx| {
+                        this.dispatch_cmd(cmd, cx);
+                    }),
+                )
+                .child(label)
+        };
+
+        let label_w = s(136.0);
+
+        // Card 1: Credentials (User Name, Password, Verification Code, Website, API Token)
+        let mut card1 = div()
+            .rounded(px(10.0))
+            .bg(rgb(bg_card))
+            .border_1()
+            .border_color(rgb(border))
+            .flex()
+            .flex_col();
+
+        // User Name row
+        card1 = card1.child(
+            div()
+                .px(px(s(16.0)))
+                .py(px(s(12.0)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(s(12.0)))
+                        .child(
+                            div()
+                                .w(px(label_w))
+                                .text_size(px(font_sz))
+                                .text_color(rgb(muted))
+                                .child(self.tr("User Name").to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(font_sz))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(fg))
+                                .child(entry.username.clone()),
+                        ),
+                )
+                .child(copy_cmd_btn(
+                    "pw-copy-user",
+                    self.tr("Copy").to_string(),
+                    PwCmd::CopyUser,
+                    cx,
+                )),
+        );
+
+        // Password row (if present or Login entry)
+        if !entry.password.is_empty() || entry.kind == EntryKind::Login {
+            let pw_display = if entry.password.is_empty() {
+                "—".to_string()
+            } else if self.reveal_password {
+                entry.password.expose().to_string()
+            } else {
+                "•".repeat(entry.password.len().clamp(8, 18))
+            };
+            card1 = card1.child(div().h(px(1.0)).mx(px(s(16.0))).bg(rgb(hairline))).child(
+                div()
+                    .px(px(s(16.0)))
+                    .py(px(s(12.0)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s(12.0)))
+                            .child(
+                                div()
+                                    .w(px(label_w))
+                                    .text_size(px(font_sz))
+                                    .text_color(rgb(muted))
+                                    .child(self.tr("Password").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(font_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(fg))
+                                    .child(pw_display),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .id("pw-eye-toggle")
+                                    .w(px(s(26.0)))
+                                    .h(px(s(26.0)))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.reveal_password = !this.reveal_password;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        img(pw_icon_image(
+                                            if self.reveal_password {
+                                                PwIcon::EyeClosed
+                                            } else {
+                                                PwIcon::EyeOpen
+                                            },
+                                            s(18.0) as u32,
+                                            muted,
+                                        ))
+                                        .w(px(s(18.0)))
+                                        .h(px(s(18.0))),
+                                    ),
+                            )
+                            .child(copy_cmd_btn(
+                                "pw-copy-pass",
+                                self.tr("Copy").to_string(),
+                                PwCmd::CopyPass,
+                                cx,
+                            )),
+                    ),
+            );
+        }
+
+        // Verification Code (TOTP) row with live countdown ring
+        if let Some(totp_cfg) = entry.parsed_totp()
+            && let Ok(code) = totp_cfg.generate_at(self.now_unix)
+        {
+            let ring_color = if code.remaining_secs <= 5 {
+                0xD93838
+            } else if code.remaining_secs <= 10 {
+                0xD9822B
+            } else {
+                accent_blue
+            };
+            let track_color = lerp_color(border, bg_card, 0.35);
+            let bucket = ((code.progress_fraction() * 30.0).round() as u8).clamp(1, 30);
+            let ring_sz = s(28.0);
+            let ring_txt_sz = (font_sz * 0.78).round();
+            card1 = card1.child(div().h(px(1.0)).mx(px(s(16.0))).bg(rgb(hairline))).child(
+                div()
+                    .px(px(s(16.0)))
+                    .py(px(s(12.0)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s(12.0)))
+                            .child(
+                                div()
+                                    .w(px(label_w))
+                                    .text_size(px(font_sz))
+                                    .text_color(rgb(muted))
+                                    .child(self.tr("Verification Code").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(s(10.0)))
+                                    .child(
+                                        div()
+                                            .text_size(px((font_sz * 1.45).round()))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(accent_blue))
+                                            .child(code.formatted()),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(ring_sz))
+                                            .h(px(ring_sz))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                img(pw_icon_image(
+                                                    PwIcon::TotpRing {
+                                                        remaining_bucket: bucket,
+                                                        color_rgb: ring_color,
+                                                        track_rgb: track_color,
+                                                    },
+                                                    ring_sz as u32,
+                                                    ring_color,
+                                                ))
+                                                .absolute()
+                                                .inset_0()
+                                                .w(px(ring_sz))
+                                                .h(px(ring_sz)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(ring_txt_sz))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(ring_color))
+                                                    .child(format!("{}s", code.remaining_secs)),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(copy_cmd_btn(
+                        "pw-copy-totp",
+                        self.tr("Copy").to_string(),
+                        PwCmd::CopyTotp,
+                        cx,
+                    )),
+            );
+        }
+
+        // Website row
+        if !entry.url.is_empty() {
+            card1 = card1.child(div().h(px(1.0)).mx(px(s(16.0))).bg(rgb(hairline))).child(
+                div()
+                    .px(px(s(16.0)))
+                    .py(px(s(12.0)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s(12.0)))
+                            .child(
+                                div()
+                                    .w(px(label_w))
+                                    .text_size(px(font_sz))
+                                    .text_color(rgb(muted))
+                                    .child(self.tr("Website").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(font_sz))
+                                    .text_color(rgb(accent_blue))
+                                    .child(entry.url.clone()),
+                            ),
+                    )
+                    .child(copy_cmd_btn(
+                        "pw-copy-url",
+                        self.tr("Copy").to_string(),
+                        PwCmd::CopyUrl,
+                        cx,
+                    )),
+            );
+        }
+
+        // API Token row (with eye reveal toggle + command-dispatched copy)
+        if !entry.api_token.is_empty() {
+            let tok_disp = if self.reveal_api_token {
+                entry.api_token.expose().to_string()
+            } else {
+                "•".repeat(entry.api_token.len().clamp(10, 20))
+            };
+            card1 = card1.child(div().h(px(1.0)).mx(px(s(16.0))).bg(rgb(hairline))).child(
+                div()
+                    .px(px(s(16.0)))
+                    .py(px(s(12.0)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s(12.0)))
+                            .child(
+                                div()
+                                    .w(px(label_w))
+                                    .text_size(px(font_sz))
+                                    .text_color(rgb(muted))
+                                    .child(self.tr("API Token").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(font_sz))
+                                    .text_color(rgb(fg))
+                                    .child(tok_disp),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .id("pw-token-eye-toggle")
+                                    .w(px(s(26.0)))
+                                    .h(px(s(26.0)))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.reveal_api_token = !this.reveal_api_token;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        img(pw_icon_image(
+                                            if self.reveal_api_token {
+                                                PwIcon::EyeClosed
+                                            } else {
+                                                PwIcon::EyeOpen
+                                            },
+                                            s(18.0) as u32,
+                                            muted,
+                                        ))
+                                        .w(px(s(18.0)))
+                                        .h(px(s(18.0))),
+                                    ),
+                            )
+                            .child(copy_cmd_btn(
+                                "pw-copy-token",
+                                self.tr("Copy").to_string(),
+                                PwCmd::CopyApiToken,
+                                cx,
+                            )),
+                    ),
+            );
+        }
+
+        // Card 2: Security strength pill, SSH Key & Notes
+        let mut card2 = div()
+            .rounded(px(10.0))
+            .bg(rgb(bg_card))
+            .border_1()
+            .border_color(rgb(border))
+            .flex()
+            .flex_col();
+
+        let mut card2_has_row = false;
+        if !entry.password.is_empty() {
+            let st = evaluate_strength(entry.password.expose());
+            let (pill_bg, pill_fg, dot) = match st.level {
+                StrengthLevel::Strong => {
+                    if dark {
+                        (0x1E3B2B, 0x62D992, 0x22A85B)
+                    } else {
+                        (0xE2F6EA, 0x1B7F46, 0x22A85B)
+                    }
+                }
+                StrengthLevel::Good => {
+                    if dark {
+                        (0x1F324E, 0x7AB4FF, 0x3D8BFF)
+                    } else {
+                        (0xE8F1FD, 0x1C5FB8, 0x1D75F2)
+                    }
+                }
+                StrengthLevel::Fair => {
+                    if dark {
+                        (0x3E2E1D, 0xF0B25A, 0xD9822B)
+                    } else {
+                        (0xFDF1E0, 0x9A5B13, 0xD9822B)
+                    }
+                }
+                StrengthLevel::Weak => {
+                    if dark {
+                        (0x452224, 0xFF8585, 0xE5484D)
+                    } else {
+                        (0xFDECEC, 0xB42318, 0xD92D20)
+                    }
+                }
+            };
+            card2 = card2.child(
+                div()
+                    .px(px(s(16.0)))
+                    .py(px(s(12.0)))
+                    .flex()
+                    .items_center()
+                    .gap(px(s(12.0)))
+                    .child(
+                        div()
+                            .w(px(label_w))
+                            .text_size(px(font_sz))
+                            .text_color(rgb(muted))
+                            .child(self.tr("Security").to_string()),
+                    )
+                    .child(
+                        div()
+                            .h(px(s(24.0)))
+                            .px(px(s(10.0)))
+                            .rounded(px(s(12.0)))
+                            .bg(rgb(pill_bg))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(rgb(dot)))
+                            .child(
+                                div()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(pill_fg))
+                                    .child(self.tr(st.level.label_key()).to_string()),
+                            ),
+                    ),
+            );
+            card2_has_row = true;
+        }
+
+        if entry.has_ssh_key() {
+            if card2_has_row {
+                card2 = card2.child(div().h(px(1.0)).mx(px(s(16.0))).bg(rgb(hairline)));
+            }
+            let ssh_label = if !entry.ssh_key_name.is_empty() {
+                entry.ssh_key_name.clone()
+            } else {
+                entry.ssh_fingerprint.clone()
+            };
+            card2 = card2.child(
+                div()
+                    .px(px(s(16.0)))
+                    .py(px(s(12.0)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(s(12.0)))
+                            .child(
+                                div()
+                                    .w(px(label_w))
+                                    .text_size(px(font_sz))
+                                    .text_color(rgb(muted))
+                                    .child(self.tr("SSH Key").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(font_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(fg))
+                                    .child(ssh_label),
+                            ),
+                    )
+                    .child(copy_cmd_btn(
+                        "pw-copy-ssh",
+                        self.tr("Copy").to_string(),
+                        PwCmd::CopySshPub,
+                        cx,
+                    )),
+            );
+            card2_has_row = true;
+        }
+
+        if !entry.notes.is_empty() {
+            if card2_has_row {
+                card2 = card2.child(div().h(px(1.0)).mx(px(s(16.0))).bg(rgb(hairline)));
+            }
+            card2 = card2.child(
+                div()
+                    .px(px(s(16.0)))
+                    .py(px(s(12.0)))
+                    .flex()
+                    .items_start()
+                    .gap(px(s(12.0)))
+                    .child(
+                        div()
+                            .w(px(label_w))
+                            .flex_shrink_0()
+                            .text_size(px(font_sz))
+                            .text_color(rgb(muted))
+                            .child(self.tr("Notes").to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(font_sz))
+                            .text_color(rgb(fg))
+                            .child(entry.notes.clone()),
+                    ),
+            );
+            card2_has_row = true;
+        }
+
+        let mut pane = div()
+            .id("pw-inspector-pane")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(rgb(bg_inspector))
+            .p(px(s(20.0)))
+            .flex()
+            .flex_col()
+            .gap(px(s(16.0)))
+            .overflow_y_scroll()
+            .child(header)
+            .child(card1);
+        if card2_has_row {
+            pane = pane.child(card2);
+        }
+        pane
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_unlock_pane(
+        &self,
+        bg_inspector: u32,
+        bg_card: u32,
+        border: u32,
+        fg: u32,
+        muted: u32,
+        accent_blue: u32,
+        font_sz: f32,
+        small_sz: f32,
+        title_sz: f32,
+        ui_scale: f32,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let s = |v: f32| (v * ui_scale).round();
+        let vault_exists = self.vault_exists_cached;
+        let vault_label = self
+            .vault_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Personal.kdbx")
+            .to_string();
+        let v_cnt = self.discovered_vault_count.to_string();
+        let vault_badge = if self.discovered_vault_count <= 1 {
+            self.tr_fmt("{vault} ({n} vault)", &[("{vault}", &vault_label), ("{n}", &v_cnt)])
+        } else {
+            self.tr_fmt("{vault} ({n} vaults)", &[("{vault}", &vault_label), ("{n}", &v_cnt)])
+        };
+        let masked = if self.master_input.is_empty() {
+            self.tr("Master Password").to_string()
+        } else {
+            "•".repeat(self.master_input.len())
+        };
+
+        let mut card = div()
+            .w(px(s(380.0)))
+            .p(px(s(24.0)))
+            .rounded(px(12.0))
+            .bg(rgb(bg_card))
+            .border_1()
+            .border_color(rgb(border))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(s(12.0)))
+            .child(
+                img(pw_icon_image(PwIcon::CategoryAll, s(48.0) as u32, fg))
+                    .w(px(s(48.0)))
+                    .h(px(s(48.0))),
+            )
+            .child(
+                div()
+                    .text_size(px(title_sz))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(fg))
+                    .child(self.tr("Unlock Passwords").to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(small_sz))
+                    .text_color(rgb(muted))
+                    .child(self.tr("Enter your master password to decrypt your KDBX 4 vault.").to_string()),
+            )
+            .child(
+                div()
+                    .px(px(s(10.0)))
+                    .py(px(s(4.0)))
+                    .rounded(px(12.0))
+                    .bg(rgb(lerp_color(bg_card, border, 0.25)))
+                    .text_size(px(small_sz))
+                    .text_color(rgb(muted))
+                    .child(vault_badge),
+            )
+            .child(
+                div()
+                    .id("pw-master-input")
+                    .w_full()
+                    .h(px(s(34.0)))
+                    .px(px(s(10.0)))
+                    .rounded(px(7.0))
+                    .bg(rgb(bg_inspector))
+                    .border_1()
+                    .border_color(rgb(if self.active_field == ActiveField::MasterPassword {
+                        accent_blue
+                    } else {
+                        border
+                    }))
+                    .flex()
+                    .items_center()
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _w, cx| {
+                            this.active_field = ActiveField::MasterPassword;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(font_sz))
+                            .text_color(rgb(if self.master_input.is_empty() {
+                                muted
+                            } else {
+                                fg
+                            }))
+                            .child(masked),
+                    ),
+            );
+
+        if let Some(ref err) = self.unlock_error {
+            card = card.child(
+                div()
+                    .w_full()
+                    .px(px(s(10.0)))
+                    .py(px(s(6.0)))
+                    .rounded(px(6.0))
+                    .bg(rgb(if dark { 0x452224 } else { 0xFDECEC }))
+                    .text_size(px(small_sz))
+                    .text_color(rgb(if dark { 0xFF8585 } else { 0xB42318 }))
+                    .child(err.clone()),
+            );
+        }
+
+        card = card.child(
+            div()
+                .w_full()
+                .flex()
+                .gap(px(s(8.0)))
+                .child(
+                    div()
+                        .id("pw-btn-unlock")
+                        .flex_1()
+                        .h(px(s(32.0)))
+                        .rounded(px(7.0))
+                        .bg(rgb(accent_blue))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(font_sz))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.unlock_vault(cx);
+                            }),
+                        )
+                        .child(if vault_exists {
+                            self.tr("Unlock").to_string()
+                        } else {
+                            self.tr("Create Vault").to_string()
+                        }),
+                ),
+        );
+
+        div()
+            .id("pw-inspector-pane")
+            .flex_1()
+            .min_h_0()
+            .bg(rgb(bg_inspector))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_modal(
+        &self,
+        bg_card: u32,
+        border: u32,
+        hairline: u32,
+        fg: u32,
+        muted: u32,
+        accent_blue: u32,
+        font_sz: f32,
+        small_sz: f32,
+        ui_scale: f32,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let s = |v: f32| (v * ui_scale).round();
+        let dialog_content: gpui::Div = match &self.modal {
+            ActiveModal::Generator => {
+                let st = if self.gen_passphrase_mode {
+                    evaluate_passphrase_strength(&self.gen_phrase_opts)
+                } else {
+                    evaluate_strength(self.gen_preview.expose())
+                };
+                let bits_str = format!("{:.0}", st.entropy_bits);
+                let strength_line = self.tr_fmt(
+                    "{strength} · {bits} bits entropy",
+                    &[
+                        ("{strength}", self.tr(st.level.label_key())),
+                        ("{bits}", &bits_str),
+                    ],
+                );
+                div()
+                    .w(px(s(440.0)))
+                    .p(px(s(20.0)))
+                    .rounded(px(12.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(12.0)))
+                    .child(
+                        div()
+                            .text_size(px((font_sz * 1.2).round()))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(fg))
+                            .child(self.tr("Password Generator…").trim_end_matches('…').to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .id("gen-mode-pw")
+                                    .flex_1()
+                                    .h(px(s(28.0)))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(if !self.gen_passphrase_mode {
+                                        accent_blue
+                                    } else {
+                                        lerp_color(bg_card, border, 0.28)
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(if !self.gen_passphrase_mode {
+                                        0xFFFFFF
+                                    } else {
+                                        fg
+                                    }))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.gen_passphrase_mode = false;
+                                            this.regenerate_preview();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Generate Password").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("gen-mode-phrase")
+                                    .flex_1()
+                                    .h(px(s(28.0)))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(if self.gen_passphrase_mode {
+                                        accent_blue
+                                    } else {
+                                        lerp_color(bg_card, border, 0.28)
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(if self.gen_passphrase_mode {
+                                        0xFFFFFF
+                                    } else {
+                                        fg
+                                    }))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.gen_passphrase_mode = true;
+                                            this.regenerate_preview();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Generate Passphrase").to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(s(12.0)))
+                            .rounded(px(8.0))
+                            .bg(rgb(lerp_color(bg_card, self.theme.panel_bg, 0.55)))
+                            .border_1()
+                            .border_color(rgb(hairline))
+                            .text_size(px((font_sz * 1.12).round()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(fg))
+                            .child(self.gen_preview.expose().to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(small_sz))
+                            .text_color(rgb(muted))
+                            .child(strength_line),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .id("gen-regen")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(12.0)))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.regenerate_preview();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Generate").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("gen-copy")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(12.0)))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(accent_blue))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            let val = this.gen_preview.clone();
+                                            this.copy_secret(val.expose(), true, cx);
+                                        }),
+                                    )
+                                    .child(self.tr("Copy").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("gen-close")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(12.0)))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.close_modal();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Close").to_string()),
+                            ),
+                    )
+            }
+            ActiveModal::Audit => {
+                let report = self
+                    .vault
+                    .as_ref()
+                    .map(Vault::audit)
+                    .unwrap_or_default();
+                div()
+                    .w(px(s(420.0)))
+                    .p(px(s(20.0)))
+                    .rounded(px(12.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(12.0)))
+                    .child(
+                        div()
+                            .text_size(px((font_sz * 1.2).round()))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(fg))
+                            .child(self.tr("Security Audit").to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(s(6.0)))
+                            .child(
+                                div()
+                                    .text_size(px(font_sz))
+                                    .text_color(rgb(fg))
+                                    .child(format!(
+                                        "{}: {}",
+                                        self.tr("Weak Passwords"),
+                                        report.weak_entry_ids.len()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(font_sz))
+                                    .text_color(rgb(fg))
+                                    .child(format!(
+                                        "{}: {}",
+                                        self.tr("Reused Passwords"),
+                                        report.reused_entry_ids.len()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(font_sz))
+                                    .text_color(rgb(fg))
+                                    .child(format!(
+                                        "{}: {}",
+                                        self.tr("Missing 2FA"),
+                                        report.missing_totp_ids.len()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("audit-close")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(14.0)))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(accent_blue))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.close_modal();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Close").to_string()),
+                            ),
+                    )
+            }
+            ActiveModal::EditItem { .. } => {
+                let field_bg = lerp_color(bg_card, self.theme.panel_bg, if dark { 0.45 } else { 0.35 });
+                let mask_or_show = |sec: &SecretString| {
+                    if self.reveal_edit_secrets || sec.is_empty() {
+                        sec.expose().to_string()
+                    } else {
+                        "•".repeat(sec.len().clamp(1, 24))
+                    }
+                };
+                let field = |id: &'static str,
+                             label: String,
+                             val: String,
+                             target: ActiveField,
+                             cx: &mut Context<Self>| {
+                    let focused = self.active_field == target;
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_size(px(small_sz))
+                                .text_color(rgb(muted))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .id(id)
+                                .h(px(s(30.0)))
+                                .px(px(s(9.0)))
+                                .rounded(px(6.0))
+                                .bg(rgb(field_bg))
+                                .border_1()
+                                .border_color(rgb(if focused { accent_blue } else { border }))
+                                .flex()
+                                .items_center()
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _w, cx| {
+                                        this.active_field = target;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .text_size(px(font_sz))
+                                        .text_color(rgb(fg))
+                                        .child(val),
+                                ),
+                        )
+                };
+
+                let totp_label = self.tr_fmt(
+                    "{label} (otpauth:// or Base32)",
+                    &[("{label}", self.tr("Verification Code"))],
+                );
+                div()
+                    .w(px(s(460.0)))
+                    .p(px(s(20.0)))
+                    .rounded(px(12.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(9.0)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px((font_sz * 1.2).round()))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(fg))
+                                    .child(self.tr("Edit Item…").trim_end_matches('…').to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("ed-reveal-secrets")
+                                    .h(px(s(24.0)))
+                                    .px(px(s(10.0)))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.reveal_edit_secrets = !this.reveal_edit_secrets;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if self.reveal_edit_secrets {
+                                        self.tr("Hide").to_string()
+                                    } else {
+                                        self.tr("Show").to_string()
+                                    }),
+                            ),
+                    )
+                    .child(field(
+                        "ed-title",
+                        self.tr("Title").to_string(),
+                        self.draft.title.clone(),
+                        ActiveField::EditTitle,
+                        cx,
+                    ))
+                    .child(field(
+                        "ed-user",
+                        self.tr("User Name").to_string(),
+                        self.draft.username.clone(),
+                        ActiveField::EditUser,
+                        cx,
+                    ))
+                    .child(field(
+                        "ed-pass",
+                        self.tr("Password").to_string(),
+                        mask_or_show(&self.draft.password),
+                        ActiveField::EditPassword,
+                        cx,
+                    ))
+                    .child(field(
+                        "ed-url",
+                        self.tr("Website").to_string(),
+                        self.draft.url.clone(),
+                        ActiveField::EditUrl,
+                        cx,
+                    ))
+                    .child(field(
+                        "ed-totp",
+                        totp_label,
+                        mask_or_show(&self.draft.totp_uri),
+                        ActiveField::EditTotp,
+                        cx,
+                    ))
+                    .child(field(
+                        "ed-api-token",
+                        self.tr("API Token").to_string(),
+                        mask_or_show(&self.draft.api_token),
+                        ActiveField::EditApiToken,
+                        cx,
+                    ))
+                    .child(field(
+                        "ed-notes",
+                        self.tr("Notes").to_string(),
+                        self.draft.notes.clone(),
+                        ActiveField::EditNotes,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .pt(px(s(6.0)))
+                            .child(
+                                div()
+                                    .id("ed-gen-ssh")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(10.0)))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            if let Ok(pair) =
+                                                generate_ed25519_keypair(&this.draft.username)
+                                            {
+                                                let slug: String = this
+                                                    .draft
+                                                    .title
+                                                    .chars()
+                                                    .map(|c| {
+                                                        if c.is_ascii_alphanumeric() {
+                                                            c.to_ascii_lowercase()
+                                                        } else {
+                                                            '_'
+                                                        }
+                                                    })
+                                                    .take(24)
+                                                    .collect();
+                                                let clean_slug = slug.trim_matches('_');
+                                                let base = if clean_slug.is_empty() {
+                                                    "renku".to_string()
+                                                } else {
+                                                    clean_slug.to_string()
+                                                };
+                                                this.draft.ssh_key_name =
+                                                    format!("id_ed25519_{base}.pub");
+                                                this.draft.ssh_public_key = pair.public_key_openssh;
+                                                this.draft.ssh_private_key = pair.private_key_pem;
+                                                this.draft.ssh_fingerprint = pair.fingerprint_sha256;
+                                                let msg = this
+                                                    .tr("Generated Ed25519 SSH keypair.")
+                                                    .to_string();
+                                                this.show_toast(msg);
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child(self.tr("Generate SSH Key").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(s(8.0)))
+                                    .child(
+                                        div()
+                                            .id("ed-cancel")
+                                            .h(px(s(28.0)))
+                                            .px(px(s(12.0)))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(rgb(border))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(small_sz))
+                                            .text_color(rgb(fg))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _ev, _w, cx| {
+                                                    this.close_modal();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(self.tr("Cancel").to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ed-save")
+                                            .h(px(s(28.0)))
+                                            .px(px(s(14.0)))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(accent_blue))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(small_sz))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xFFFFFF))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _ev, _w, cx| {
+                                                    this.commit_edit_draft(cx);
+                                                }),
+                                            )
+                                            .child(self.tr("Save").to_string()),
+                                    ),
+                            ),
+                    )
+            }
+            ActiveModal::None => div(),
+        };
+
+        div()
+            .id("pw-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui::rgba(0x0000_0055))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.close_modal();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(dialog_content),
+            )
+    }
+}

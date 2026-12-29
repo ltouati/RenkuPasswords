@@ -1,0 +1,105 @@
+1	french	application/x-vnd.RenkuOS-Passwords	0
+Passwords	Passwords		Mots de passe
+File	Passwords		Fichier
+Edit	Passwords		Édition
+Edit…	Passwords		Modifier
+Vault	Passwords		Coffre
+View	Passwords		Affichage
+New Item…	Passwords		Nouvel élément…
+Save Vault	Passwords		Enregistrer le coffre
+Export SSH Key…	Passwords		Exporter la clé SSH…
+Lock Vault	Passwords		Verrouiller le coffre
+Quit	Passwords		Quitter
+Copy Username	Passwords		Copier le nom d’utilisateur
+Copy Password	Passwords		Copier le mot de passe
+Copy Verification Code	Passwords		Copier le code de vérification
+Edit Item…	Passwords		Modifier l’élément…
+Delete Item	Passwords		Supprimer l’élément
+Restore Item	Passwords		Restaurer l’élément
+Purge Permanently	Passwords		Supprimer définitivement
+Password Generator…	Passwords		Générateur de mot de passe…
+Security Audit…	Passwords		Audit de sécurité…
+Security Audit	Passwords		Audit de sécurité
+Search passwords…	Passwords		Rechercher des mots de passe…
++ New Item	Passwords		+ Nouvel élément
+Generate	Passwords		Générer
+Unlocked	Passwords		Déverrouillé
+Locked	Passwords		Verrouillé
+Lock	Passwords		Verrouiller
+All	Passwords		Tous
+2FA Codes	Passwords		Codes 2FA
+SSH Keys	Passwords		Clés SSH
+API Tokens	Passwords		Jetons API
+VAULTS	Passwords		COFFRES
+Recently Deleted	Passwords		Supprimés récemment
+Updated	Passwords		Mis à jour
+User Name	Passwords		Nom d’utilisateur
+Password	Passwords		Mot de passe
+Verification Code	Passwords		Code de vérification
+Website	Passwords		Site web
+API Token	Passwords		Jeton API
+Security	Passwords		Sécurité
+SSH Key	Passwords		Clé SSH
+Notes	Passwords		Notes
+Copy	Passwords		Copier
+Copied!	Passwords		Copié !
+Show	Passwords		Afficher
+Hide	Passwords		Masquer
+Weak Password	Passwords		Mot de passe faible
+Fair Password	Passwords		Mot de passe moyen
+Good Password	Passwords		Bon mot de passe
+Strong Password	Passwords		Mot de passe fort
+Title	Passwords		Titre
+Save	Passwords		Enregistrer
+Cancel	Passwords		Annuler
+Close	Passwords		Fermer
+Generate Password	Passwords		Générer un mot de passe
+Generate Passphrase	Passwords		Générer une phrase secrète
+Generate SSH Key	Passwords		Générer une clé SSH
+Weak Passwords	Passwords		Mots de passe faibles
+Reused Passwords	Passwords		Mots de passe réutilisés
+Missing 2FA	Passwords		2FA manquante
+Unlock Passwords	Passwords		Déverrouiller Mots de passe
+Enter your master password to decrypt your KDBX 4 vault.	Passwords		Saisissez votre mot de passe maître pour déchiffrer votre coffre KDBX 4.
+Master Password	Passwords		Mot de passe maître
+Unlock	Passwords		Déverrouiller
+Create Vault	Passwords		Créer un coffre
+No items match your filter.	Passwords		Aucun élément ne correspond à votre filtre.
+Select an item to view details.	Passwords		Sélectionnez un élément pour voir les détails.
+item	Passwords		élément
+items	Passwords		éléments
+Exported to ~/.ssh	Passwords		Exporté vers ~/.ssh
+Auto-lock in {n} min	Passwords		Verrouillage auto dans {n} min
+Clipboard clears in {n}s	Passwords		Presse-papiers effacé dans {n} s
+Master password cannot be empty.	Passwords		Le mot de passe maître ne peut pas être vide.
+Save error: {err}	Passwords		Erreur d’enregistrement : {err}
+Title is required.	Passwords		Le titre est obligatoire.
+Invalid TOTP: {err}	Passwords		Code TOTP invalide : {err}
+SSH export error: {err}	Passwords		Erreur d’export SSH : {err}
+Vault saved.	Passwords		Coffre enregistré.
+Generated Ed25519 SSH keypair.	Passwords		Paire de clés SSH Ed25519 générée.
+{vault} ({n} vault)	Passwords		{vault} ({n} coffre)
+{vault} ({n} vaults)	Passwords		{vault} ({n} coffres)
+{strength} · {bits} bits entropy	Passwords		{strength} · {bits} bits d’entropie
+{label} (otpauth:// or Base32)	Passwords		{label} (otpauth:// ou Base32)
+just now	Passwords		à l’instant
+{n} min ago	Passwords		il y a {n} min
+1 hour ago	Passwords		il y a 1 heure
+{n} hours ago	Passwords		il y a {n} heures
+1 day ago	Passwords		il y a 1 jour
+{n} days ago	Passwords		il y a {n} jours
+Lock Passwords Vault	Passwords		Verrouiller le coffre Mots de passe
+Immediately lock {vault} vault & zeroize memory	Passwords		Verrouiller immédiatement le coffre {vault} et effacer la mémoire
+Vaults are already locked	Passwords		Les coffres sont déjà verrouillés
+Clears all decrypted secrets from memory and locks open vaults.	Passwords		Efface tous les secrets déchiffrés de la mémoire et verrouille les coffres ouverts.
+Generate Strong Password (20 chars)	Passwords		Générer un mot de passe fort (20 car.)
+Press Enter to copy password to clipboard	Passwords		Appuyez sur Entrée pour copier le mot de passe
+Generator	Passwords		Générateur
+20-character random password (upper, lower, digits, symbols)	Passwords		Mot de passe aléatoire de 20 caractères (maj., min., chiffres, symboles)
+Generate Passphrase (5 words)	Passwords		Générer une phrase secrète (5 mots)
+Press Enter to copy memorable passphrase to clipboard	Passwords		Appuyez sur Entrée pour copier la phrase secrète
+5-word Diceware passphrase with random 2-digit suffix	Passwords		Phrase secrète Diceware de 5 mots avec nombre aléatoire à 2 chiffres
+Unlocked · {vault} ({n} items)	Passwords		Déverrouillé · {vault} ({n} éléments)
+Locked · Open Passwords to unlock your vault	Passwords		Verrouillé · Ouvrez Mots de passe pour déverrouiller votre coffre
+KeePass KDBX 4 vault, 2FA verification codes, SSH keys & audit	Passwords		Coffre KeePass KDBX 4, codes 2FA, clés SSH et audit
+Passwords vault locked.	Passwords		Coffre Mots de passe verrouillé.

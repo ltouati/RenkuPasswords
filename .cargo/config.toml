@@ -1,0 +1,9 @@
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+#
+# Host builds (`cargo test`, `cargo clippy`) work out of the box with no extra flags.
+# For x86_64-unknown-haiku cross-compilation, set:
+#   CARGO_TARGET_X86_64_UNKNOWN_HAIKU_LINKER
+#   CARGO_TARGET_X86_64_UNKNOWN_HAIKU_AR
+#   CARGO_TARGET_X86_64_UNKNOWN_HAIKU_RUSTFLAGS
+# (handled automatically by CI and local build scripts).

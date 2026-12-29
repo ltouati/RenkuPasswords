@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/renku-passwords-core",
+    "crates/renku-passwords-cc-widget",
+    "crates/renku-passwords-spotlight",
+]
+
+[package]
+name = "renku-passwords"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Native KDBX 4 password manager, TOTP authenticator, SSH key vault, and security auditor for RenkuOS built on GPUI"
+
+[[bin]]
+name = "renku-passwords"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+gpui-renku = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-kit = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-passwords-core = { path = "crates/renku-passwords-core" }
+renku-window = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+smallvec = "1.15"
+zeroize = { version = "1.8", features = ["derive"] }

@@ -1,0 +1,105 @@
+1	spanish	application/x-vnd.RenkuOS-Passwords	0
+Passwords	Passwords		Contraseñas
+File	Passwords		Archivo
+Edit	Passwords		Edición
+Edit…	Passwords		Editar
+Vault	Passwords		Bóveda
+View	Passwords		Ver
+New Item…	Passwords		Nuevo elemento…
+Save Vault	Passwords		Guardar bóveda
+Export SSH Key…	Passwords		Exportar clave SSH…
+Lock Vault	Passwords		Bloquear bóveda
+Quit	Passwords		Salir
+Copy Username	Passwords		Copiar usuario
+Copy Password	Passwords		Copiar contraseña
+Copy Verification Code	Passwords		Copiar código de verificación
+Edit Item…	Passwords		Editar elemento…
+Delete Item	Passwords		Eliminar elemento
+Restore Item	Passwords		Restaurar elemento
+Purge Permanently	Passwords		Eliminar permanentemente
+Password Generator…	Passwords		Generador de contraseñas…
+Security Audit…	Passwords		Auditoría de seguridad…
+Security Audit	Passwords		Auditoría de seguridad
+Search passwords…	Passwords		Buscar contraseñas…
++ New Item	Passwords		+ Nuevo elemento
+Generate	Passwords		Generar
+Unlocked	Passwords		Desbloqueado
+Locked	Passwords		Bloqueado
+Lock	Passwords		Bloquear
+All	Passwords		Todos
+2FA Codes	Passwords		Códigos 2FA
+SSH Keys	Passwords		Claves SSH
+API Tokens	Passwords		Tokens API
+VAULTS	Passwords		BÓVEDAS
+Recently Deleted	Passwords		Eliminados recientemente
+Updated	Passwords		Actualizado
+User Name	Passwords		Usuario
+Password	Passwords		Contraseña
+Verification Code	Passwords		Código de verificación
+Website	Passwords		Sitio web
+API Token	Passwords		Token API
+Security	Passwords		Seguridad
+SSH Key	Passwords		Clave SSH
+Notes	Passwords		Notas
+Copy	Passwords		Copiar
+Copied!	Passwords		¡Copiado!
+Show	Passwords		Mostrar
+Hide	Passwords		Ocultar
+Weak Password	Passwords		Contraseña débil
+Fair Password	Passwords		Contraseña aceptable
+Good Password	Passwords		Buena contraseña
+Strong Password	Passwords		Contraseña fuerte
+Title	Passwords		Título
+Save	Passwords		Guardar
+Cancel	Passwords		Cancelar
+Close	Passwords		Cerrar
+Generate Password	Passwords		Generar contraseña
+Generate Passphrase	Passwords		Generar frase de paso
+Generate SSH Key	Passwords		Generar clave SSH
+Weak Passwords	Passwords		Contraseñas débiles
+Reused Passwords	Passwords		Contraseñas reutilizadas
+Missing 2FA	Passwords		Sin 2FA
+Unlock Passwords	Passwords		Desbloquear Contraseñas
+Enter your master password to decrypt your KDBX 4 vault.	Passwords		Introduzca su contraseña maestra para descifrar su bóveda KDBX 4.
+Master Password	Passwords		Contraseña maestra
+Unlock	Passwords		Desbloquear
+Create Vault	Passwords		Crear bóveda
+No items match your filter.	Passwords		Ningún elemento coincide con el filtro.
+Select an item to view details.	Passwords		Seleccione un elemento para ver los detalles.
+item	Passwords		elemento
+items	Passwords		elementos
+Exported to ~/.ssh	Passwords		Exportado a ~/.ssh
+Auto-lock in {n} min	Passwords		Bloqueo auto en {n} min
+Clipboard clears in {n}s	Passwords		Portapapeles se borra en {n} s
+Master password cannot be empty.	Passwords		La contraseña maestra no puede estar vacía.
+Save error: {err}	Passwords		Error al guardar: {err}
+Title is required.	Passwords		El título es obligatorio.
+Invalid TOTP: {err}	Passwords		TOTP no válido: {err}
+SSH export error: {err}	Passwords		Error al exportar SSH: {err}
+Vault saved.	Passwords		Bóveda guardada.
+Generated Ed25519 SSH keypair.	Passwords		Par de claves SSH Ed25519 generado.
+{vault} ({n} vault)	Passwords		{vault} ({n} bóveda)
+{vault} ({n} vaults)	Passwords		{vault} ({n} bóvedas)
+{strength} · {bits} bits entropy	Passwords		{strength} · {bits} bits de entropía
+{label} (otpauth:// or Base32)	Passwords		{label} (otpauth:// o Base32)
+just now	Passwords		ahora mismo
+{n} min ago	Passwords		hace {n} min
+1 hour ago	Passwords		hace 1 hora
+{n} hours ago	Passwords		hace {n} horas
+1 day ago	Passwords		hace 1 día
+{n} days ago	Passwords		hace {n} días
+Lock Passwords Vault	Passwords		Bloquear bóveda de Contraseñas
+Immediately lock {vault} vault & zeroize memory	Passwords		Bloquear inmediatamente la bóveda {vault} y limpiar memoria
+Vaults are already locked	Passwords		Las bóvedas ya están bloqueadas
+Clears all decrypted secrets from memory and locks open vaults.	Passwords		Borra todos los secretos descifrados de la memoria y bloquea las bóvedas abiertas.
+Generate Strong Password (20 chars)	Passwords		Generar contraseña fuerte (20 caract.)
+Press Enter to copy password to clipboard	Passwords		Pulse Intro para copiar la contraseña
+Generator	Passwords		Generador
+20-character random password (upper, lower, digits, symbols)	Passwords		Contraseña aleatoria de 20 caracteres (mayús., minús., dígitos, símbolos)
+Generate Passphrase (5 words)	Passwords		Generar frase de paso (5 palabras)
+Press Enter to copy memorable passphrase to clipboard	Passwords		Pulse Intro para copiar la frase de paso
+5-word Diceware passphrase with random 2-digit suffix	Passwords		Frase Diceware de 5 palabras con sufijo aleatorio de 2 dígitos
+Unlocked · {vault} ({n} items)	Passwords		Desbloqueado · {vault} ({n} elementos)
+Locked · Open Passwords to unlock your vault	Passwords		Bloqueado · Abra Contraseñas para desbloquear su bóveda
+KeePass KDBX 4 vault, 2FA verification codes, SSH keys & audit	Passwords		Bóveda KeePass KDBX 4, códigos 2FA, claves SSH y auditoría
+Passwords vault locked.	Passwords		Bóveda de Contraseñas bloqueada.

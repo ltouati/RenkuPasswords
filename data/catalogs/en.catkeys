@@ -1,0 +1,105 @@
+1	english	application/x-vnd.RenkuOS-Passwords	0
+Passwords	Passwords		Passwords
+File	Passwords		File
+Edit	Passwords		Edit
+Edit…	Passwords		Edit
+Vault	Passwords		Vault
+View	Passwords		View
+New Item…	Passwords		New Item…
+Save Vault	Passwords		Save Vault
+Export SSH Key…	Passwords		Export SSH Key…
+Lock Vault	Passwords		Lock Vault
+Quit	Passwords		Quit
+Copy Username	Passwords		Copy Username
+Copy Password	Passwords		Copy Password
+Copy Verification Code	Passwords		Copy Verification Code
+Edit Item…	Passwords		Edit Item…
+Delete Item	Passwords		Delete Item
+Restore Item	Passwords		Restore Item
+Purge Permanently	Passwords		Purge Permanently
+Password Generator…	Passwords		Password Generator…
+Security Audit…	Passwords		Security Audit…
+Security Audit	Passwords		Security Audit
+Search passwords…	Passwords		Search passwords…
++ New Item	Passwords		+ New Item
+Generate	Passwords		Generate
+Unlocked	Passwords		Unlocked
+Locked	Passwords		Locked
+Lock	Passwords		Lock
+All	Passwords		All
+2FA Codes	Passwords		2FA Codes
+SSH Keys	Passwords		SSH Keys
+API Tokens	Passwords		API Tokens
+VAULTS	Passwords		VAULTS
+Recently Deleted	Passwords		Recently Deleted
+Updated	Passwords		Updated
+User Name	Passwords		User Name
+Password	Passwords		Password
+Verification Code	Passwords		Verification Code
+Website	Passwords		Website
+API Token	Passwords		API Token
+Security	Passwords		Security
+SSH Key	Passwords		SSH Key
+Notes	Passwords		Notes
+Copy	Passwords		Copy
+Copied!	Passwords		Copied!
+Show	Passwords		Show
+Hide	Passwords		Hide
+Weak Password	Passwords		Weak Password
+Fair Password	Passwords		Fair Password
+Good Password	Passwords		Good Password
+Strong Password	Passwords		Strong Password
+Title	Passwords		Title
+Save	Passwords		Save
+Cancel	Passwords		Cancel
+Close	Passwords		Close
+Generate Password	Passwords		Generate Password
+Generate Passphrase	Passwords		Generate Passphrase
+Generate SSH Key	Passwords		Generate SSH Key
+Weak Passwords	Passwords		Weak Passwords
+Reused Passwords	Passwords		Reused Passwords
+Missing 2FA	Passwords		Missing 2FA
+Unlock Passwords	Passwords		Unlock Passwords
+Enter your master password to decrypt your KDBX 4 vault.	Passwords		Enter your master password to decrypt your KDBX 4 vault.
+Master Password	Passwords		Master Password
+Unlock	Passwords		Unlock
+Create Vault	Passwords		Create Vault
+No items match your filter.	Passwords		No items match your filter.
+Select an item to view details.	Passwords		Select an item to view details.
+item	Passwords		item
+items	Passwords		items
+Exported to ~/.ssh	Passwords		Exported to ~/.ssh
+Auto-lock in {n} min	Passwords		Auto-lock in {n} min
+Clipboard clears in {n}s	Passwords		Clipboard clears in {n}s
+Master password cannot be empty.	Passwords		Master password cannot be empty.
+Save error: {err}	Passwords		Save error: {err}
+Title is required.	Passwords		Title is required.
+Invalid TOTP: {err}	Passwords		Invalid TOTP: {err}
+SSH export error: {err}	Passwords		SSH export error: {err}
+Vault saved.	Passwords		Vault saved.
+Generated Ed25519 SSH keypair.	Passwords		Generated Ed25519 SSH keypair.
+{vault} ({n} vault)	Passwords		{vault} ({n} vault)
+{vault} ({n} vaults)	Passwords		{vault} ({n} vaults)
+{strength} · {bits} bits entropy	Passwords		{strength} · {bits} bits entropy
+{label} (otpauth:// or Base32)	Passwords		{label} (otpauth:// or Base32)
+just now	Passwords		just now
+{n} min ago	Passwords		{n} min ago
+1 hour ago	Passwords		1 hour ago
+{n} hours ago	Passwords		{n} hours ago
+1 day ago	Passwords		1 day ago
+{n} days ago	Passwords		{n} days ago
+Lock Passwords Vault	Passwords		Lock Passwords Vault
+Immediately lock {vault} vault & zeroize memory	Passwords		Immediately lock {vault} vault & zeroize memory
+Vaults are already locked	Passwords		Vaults are already locked
+Clears all decrypted secrets from memory and locks open vaults.	Passwords		Clears all decrypted secrets from memory and locks open vaults.
+Generate Strong Password (20 chars)	Passwords		Generate Strong Password (20 chars)
+Press Enter to copy password to clipboard	Passwords		Press Enter to copy password to clipboard
+Generator	Passwords		Generator
+20-character random password (upper, lower, digits, symbols)	Passwords		20-character random password (upper, lower, digits, symbols)
+Generate Passphrase (5 words)	Passwords		Generate Passphrase (5 words)
+Press Enter to copy memorable passphrase to clipboard	Passwords		Press Enter to copy memorable passphrase to clipboard
+5-word Diceware passphrase with random 2-digit suffix	Passwords		5-word Diceware passphrase with random 2-digit suffix
+Unlocked · {vault} ({n} items)	Passwords		Unlocked · {vault} ({n} items)
+Locked · Open Passwords to unlock your vault	Passwords		Locked · Open Passwords to unlock your vault
+KeePass KDBX 4 vault, 2FA verification codes, SSH keys & audit	Passwords		KeePass KDBX 4 vault, 2FA verification codes, SSH keys & audit
+Passwords vault locked.	Passwords		Passwords vault locked.

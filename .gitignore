@@ -1,0 +1,7 @@
+/target
+/dist
+*.hpkg
+*.hpkg.sha256
+*.rsrc
+*.kdbx
+__pycache__/

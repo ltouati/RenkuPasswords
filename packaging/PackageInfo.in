@@ -1,0 +1,27 @@
+name			renku_passwords
+version			@VERSION@-1
+architecture		x86_64
+summary			"KeePass KDBX 4 Password Manager, TOTP & SSH Vault for RenkuOS"
+description		"Native pure-Rust password manager for RenkuOS built on GPUI, featuring full KeePass KDBX 4 (Argon2id + ChaCha20/AES-256) interoperability, RFC 6238 TOTP 2FA with live countdown rings, CSPRNG password & passphrase generator, security audit, Ed25519 SSH keypair/agent support, Control Center quick-lock widget, and SpotLight plugin."
+packager		"RenkuOS Contributors <dev@renkuos.org>"
+vendor			"RenkuOS"
+licenses {
+	"MIT"
+}
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+provides {
+	renku_passwords = @VERSION@-1
+	app:Passwords = @VERSION@-1
+	cmd:renku_passwords = @VERSION@-1
+}
+requires {
+	haiku
+}
+urls {
+	"https://github.com/ltouati/RenkuPasswords"
+}
+source-urls {
+	"https://github.com/ltouati/RenkuPasswords"
+}

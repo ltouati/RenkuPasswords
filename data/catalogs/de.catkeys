@@ -1,0 +1,105 @@
+1	german	application/x-vnd.RenkuOS-Passwords	0
+Passwords	Passwords		Passwörter
+File	Passwords		Datei
+Edit	Passwords		Bearbeiten
+Edit…	Passwords		Bearbeiten
+Vault	Passwords		Tresor
+View	Passwords		Ansicht
+New Item…	Passwords		Neuer Eintrag…
+Save Vault	Passwords		Tresor speichern
+Export SSH Key…	Passwords		SSH-Schlüssel exportieren…
+Lock Vault	Passwords		Tresor sperren
+Quit	Passwords		Beenden
+Copy Username	Passwords		Benutzernamen kopieren
+Copy Password	Passwords		Passwort kopieren
+Copy Verification Code	Passwords		Bestätigungscode kopieren
+Edit Item…	Passwords		Eintrag bearbeiten…
+Delete Item	Passwords		Eintrag löschen
+Restore Item	Passwords		Eintrag wiederherstellen
+Purge Permanently	Passwords		Endgültig löschen
+Password Generator…	Passwords		Passwortgenerator…
+Security Audit…	Passwords		Sicherheitsprüfung…
+Security Audit	Passwords		Sicherheitsprüfung
+Search passwords…	Passwords		Passwörter durchsuchen…
++ New Item	Passwords		+ Neuer Eintrag
+Generate	Passwords		Erzeugen
+Unlocked	Passwords		Entsperrt
+Locked	Passwords		Gesperrt
+Lock	Passwords		Sperren
+All	Passwords		Alle
+2FA Codes	Passwords		2FA-Codes
+SSH Keys	Passwords		SSH-Schlüssel
+API Tokens	Passwords		API-Tokens
+VAULTS	Passwords		TRESORE
+Recently Deleted	Passwords		Zuletzt gelöscht
+Updated	Passwords		Aktualisiert
+User Name	Passwords		Benutzername
+Password	Passwords		Passwort
+Verification Code	Passwords		Bestätigungscode
+Website	Passwords		Webseite
+API Token	Passwords		API-Token
+Security	Passwords		Sicherheit
+SSH Key	Passwords		SSH-Schlüssel
+Notes	Passwords		Notizen
+Copy	Passwords		Kopieren
+Copied!	Passwords		Kopiert!
+Show	Passwords		Anzeigen
+Hide	Passwords		Ausblenden
+Weak Password	Passwords		Schwaches Passwort
+Fair Password	Passwords		Mäßiges Passwort
+Good Password	Passwords		Gutes Passwort
+Strong Password	Passwords		Starkes Passwort
+Title	Passwords		Titel
+Save	Passwords		Speichern
+Cancel	Passwords		Abbrechen
+Close	Passwords		Schließen
+Generate Password	Passwords		Passwort erzeugen
+Generate Passphrase	Passwords		Passphrase erzeugen
+Generate SSH Key	Passwords		SSH-Schlüssel erzeugen
+Weak Passwords	Passwords		Schwache Passwörter
+Reused Passwords	Passwords		Wiederverwendete Passwörter
+Missing 2FA	Passwords		Fehlende 2FA
+Unlock Passwords	Passwords		Passwörter entsperren
+Enter your master password to decrypt your KDBX 4 vault.	Passwords		Geben Sie Ihr Master-Passwort ein, um Ihren KDBX-4-Tresor zu entschlüsseln.
+Master Password	Passwords		Master-Passwort
+Unlock	Passwords		Entsperren
+Create Vault	Passwords		Tresor erstellen
+No items match your filter.	Passwords		Keine Einträge entsprechen Ihrem Filter.
+Select an item to view details.	Passwords		Wählen Sie einen Eintrag aus, um Details anzuzeigen.
+item	Passwords		Eintrag
+items	Passwords		Einträge
+Exported to ~/.ssh	Passwords		Nach ~/.ssh exportiert
+Auto-lock in {n} min	Passwords		Auto-Sperre in {n} Min.
+Clipboard clears in {n}s	Passwords		Zwischenablage leert sich in {n} s
+Master password cannot be empty.	Passwords		Das Master-Passwort darf nicht leer sein.
+Save error: {err}	Passwords		Speicherfehler: {err}
+Title is required.	Passwords		Ein Titel ist erforderlich.
+Invalid TOTP: {err}	Passwords		Ungültiger TOTP-Code: {err}
+SSH export error: {err}	Passwords		SSH-Exportfehler: {err}
+Vault saved.	Passwords		Tresor gespeichert.
+Generated Ed25519 SSH keypair.	Passwords		Ed25519-SSH-Schlüsselpaar erzeugt.
+{vault} ({n} vault)	Passwords		{vault} ({n} Tresor)
+{vault} ({n} vaults)	Passwords		{vault} ({n} Tresore)
+{strength} · {bits} bits entropy	Passwords		{strength} · {bits} Bit Entropie
+{label} (otpauth:// or Base32)	Passwords		{label} (otpauth:// oder Base32)
+just now	Passwords		gerade eben
+{n} min ago	Passwords		vor {n} Min.
+1 hour ago	Passwords		vor 1 Stunde
+{n} hours ago	Passwords		vor {n} Stunden
+1 day ago	Passwords		vor 1 Tag
+{n} days ago	Passwords		vor {n} Tagen
+Lock Passwords Vault	Passwords		Passwort-Tresor sperren
+Immediately lock {vault} vault & zeroize memory	Passwords		Tresor {vault} sofort sperren und Speicher löschen
+Vaults are already locked	Passwords		Tresore sind bereits gesperrt
+Clears all decrypted secrets from memory and locks open vaults.	Passwords		Löscht alle entschlüsselten Geheimnisse aus dem Speicher und sperrt offene Tresore.
+Generate Strong Password (20 chars)	Passwords		Starkes Passwort erzeugen (20 Zeichen)
+Press Enter to copy password to clipboard	Passwords		Eingabetaste drücken, um das Passwort zu kopieren
+Generator	Passwords		Generator
+20-character random password (upper, lower, digits, symbols)	Passwords		Zufälliges 20-Zeichen-Passwort (Groß-/Kleinbuchstaben, Ziffern, Symbole)
+Generate Passphrase (5 words)	Passwords		Passphrase erzeugen (5 Wörter)
+Press Enter to copy memorable passphrase to clipboard	Passwords		Eingabetaste drücken, um die Passphrase zu kopieren
+5-word Diceware passphrase with random 2-digit suffix	Passwords		Diceware-Passphrase aus 5 Wörtern mit zufälliger 2-stelliger Zahl
+Unlocked · {vault} ({n} items)	Passwords		Entsperrt · {vault} ({n} Einträge)
+Locked · Open Passwords to unlock your vault	Passwords		Gesperrt · Passwörter öffnen, um Ihren Tresor zu entsperren
+KeePass KDBX 4 vault, 2FA verification codes, SSH keys & audit	Passwords		KeePass-KDBX-4-Tresor, 2FA-Codes, SSH-Schlüssel & Prüfung
+Passwords vault locked.	Passwords		Passwort-Tresor gesperrt.

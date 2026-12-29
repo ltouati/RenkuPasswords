@@ -1,0 +1,25 @@
+[package]
+name = "renku-passwords-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pure-Rust KDBX 4 (Argon2id + ChaCha20/AES-256), RFC 6238 TOTP, password generator/auditor, and Ed25519 SSH key/agent engine for RenkuPasswords"
+
+[dependencies]
+aes = { version = "0.8", features = ["zeroize"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc", "zeroize"] }
+chacha20 = { version = "0.9", features = ["zeroize"] }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["zeroize"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+getrandom = "0.2"
+hmac = "0.12"
+quick-xml = "0.37"
+salsa20 = { version = "0.10", features = ["zeroize"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+sha2 = "0.10"
+subtle = "2.6"
+zeroize = { version = "1.8", features = ["derive"] }

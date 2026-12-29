@@ -1,0 +1,105 @@
+1	japanese	application/x-vnd.RenkuOS-Passwords	0
+Passwords	Passwords		パスワード
+File	Passwords		ファイル
+Edit	Passwords		編集
+Edit…	Passwords		編集
+Vault	Passwords		ボールト
+View	Passwords		表示
+New Item…	Passwords		新規項目…
+Save Vault	Passwords		ボールトを保存
+Export SSH Key…	Passwords		SSH鍵をエクスポート…
+Lock Vault	Passwords		ボールトをロック
+Quit	Passwords		終了
+Copy Username	Passwords		ユーザー名をコピー
+Copy Password	Passwords		パスワードをコピー
+Copy Verification Code	Passwords		確認コードをコピー
+Edit Item…	Passwords		項目を編集…
+Delete Item	Passwords		項目を削除
+Restore Item	Passwords		項目を復元
+Purge Permanently	Passwords		完全に削除
+Password Generator…	Passwords		パスワード生成…
+Security Audit…	Passwords		セキュリティ監査…
+Security Audit	Passwords		セキュリティ監査
+Search passwords…	Passwords		パスワードを検索…
++ New Item	Passwords		+ 新規項目
+Generate	Passwords		生成
+Unlocked	Passwords		ロック解除中
+Locked	Passwords		ロック中
+Lock	Passwords		ロック
+All	Passwords		すべて
+2FA Codes	Passwords		2FAコード
+SSH Keys	Passwords		SSH鍵
+API Tokens	Passwords		APIトークン
+VAULTS	Passwords		ボールト
+Recently Deleted	Passwords		最近削除した項目
+Updated	Passwords		更新
+User Name	Passwords		ユーザー名
+Password	Passwords		パスワード
+Verification Code	Passwords		確認コード
+Website	Passwords		ウェブサイト
+API Token	Passwords		APIトークン
+Security	Passwords		セキュリティ
+SSH Key	Passwords		SSH鍵
+Notes	Passwords		メモ
+Copy	Passwords		コピー
+Copied!	Passwords		コピーしました
+Show	Passwords		表示
+Hide	Passwords		隠す
+Weak Password	Passwords		弱いパスワード
+Fair Password	Passwords		普通のパスワード
+Good Password	Passwords		良いパスワード
+Strong Password	Passwords		強力なパスワード
+Title	Passwords		タイトル
+Save	Passwords		保存
+Cancel	Passwords		キャンセル
+Close	Passwords		閉じる
+Generate Password	Passwords		パスワードを生成
+Generate Passphrase	Passwords		パスフレーズを生成
+Generate SSH Key	Passwords		SSH鍵を生成
+Weak Passwords	Passwords		弱いパスワード
+Reused Passwords	Passwords		重複パスワード
+Missing 2FA	Passwords		2FA未設定
+Unlock Passwords	Passwords		パスワードをロック解除
+Enter your master password to decrypt your KDBX 4 vault.	Passwords		マスターパスワードを入力してKDBX 4ボールトを復号します。
+Master Password	Passwords		マスターパスワード
+Unlock	Passwords		ロック解除
+Create Vault	Passwords		ボールトを作成
+No items match your filter.	Passwords		条件に一致する項目はありません。
+Select an item to view details.	Passwords		項目を選択すると詳細が表示されます。
+item	Passwords		件
+items	Passwords		件
+Exported to ~/.ssh	Passwords		~/.ssh にエクスポートしました
+Auto-lock in {n} min	Passwords		{n}分後に自動ロック
+Clipboard clears in {n}s	Passwords		クリップボードを{n}秒後に消去
+Master password cannot be empty.	Passwords		マスターパスワードは空にできません。
+Save error: {err}	Passwords		保存エラー: {err}
+Title is required.	Passwords		タイトルは必須です。
+Invalid TOTP: {err}	Passwords		無効なTOTP: {err}
+SSH export error: {err}	Passwords		SSHエクスポートエラー: {err}
+Vault saved.	Passwords		ボールトを保存しました。
+Generated Ed25519 SSH keypair.	Passwords		Ed25519 SSH鍵ペアを生成しました。
+{vault} ({n} vault)	Passwords		{vault} ({n}個のボールト)
+{vault} ({n} vaults)	Passwords		{vault} ({n}個のボールト)
+{strength} · {bits} bits entropy	Passwords		{strength} · {bits}ビットのエントロピー
+{label} (otpauth:// or Base32)	Passwords		{label} (otpauth:// または Base32)
+just now	Passwords		たった今
+{n} min ago	Passwords		{n}分前
+1 hour ago	Passwords		1時間前
+{n} hours ago	Passwords		{n}時間前
+1 day ago	Passwords		1日前
+{n} days ago	Passwords		{n}日前
+Lock Passwords Vault	Passwords		パスワードボールトをロック
+Immediately lock {vault} vault & zeroize memory	Passwords		{vault}ボールトを即座にロックしてメモリを消去
+Vaults are already locked	Passwords		ボールトはすでにロックされています
+Clears all decrypted secrets from memory and locks open vaults.	Passwords		メモリからすべての復号済みシークレットを消去し、開いているボールトをロックします。
+Generate Strong Password (20 chars)	Passwords		強力なパスワードを生成 (20文字)
+Press Enter to copy password to clipboard	Passwords		Enterキーでパスワードをクリップボードにコピー
+Generator	Passwords		ジェネレーター
+20-character random password (upper, lower, digits, symbols)	Passwords		20文字のランダムパスワード（英大小文字・数字・記号）
+Generate Passphrase (5 words)	Passwords		パスフレーズを生成 (5単語)
+Press Enter to copy memorable passphrase to clipboard	Passwords		Enterキーで覚えやすいパスフレーズをコピー
+5-word Diceware passphrase with random 2-digit suffix	Passwords		ランダムな2桁の数字付き5単語Dicewareパスフレーズ
+Unlocked · {vault} ({n} items)	Passwords		ロック解除中 · {vault} ({n}件)
+Locked · Open Passwords to unlock your vault	Passwords		ロック中 · パスワードを開いてボールトをロック解除
+KeePass KDBX 4 vault, 2FA verification codes, SSH keys & audit	Passwords		KeePass KDBX 4ボールト、2FA確認コード、SSH鍵、監査
+Passwords vault locked.	Passwords		パスワードボールトをロックしました。
