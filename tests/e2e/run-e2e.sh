@@ -370,23 +370,45 @@ EOF
 
   # Expected first entry (GitHub) password from KDBX 4 vault (pure POSIX sed, zero python3)
   EXPECTED_PW="$(/boot/system/bin/renku-passwords get --vault "$VAULT" --title "GitHub" --password-env PW_MASTER --show-password | sed -n 's/^Password: //p')"
-  test -n "$EXPECTED_PW"
+  if [ -z "$EXPECTED_PW" ]; then
+    echo "Case 9 fail: EXPECTED_PW empty" >&2
+    return 1
+  fi
 
-  # Send native Haiku B_COPY via hey -> copies selected entry password into be_clipboard
-  hey "$SIG" let View 0 of Window 0 do COPY >/dev/null 2>&1
-  sleep 0.6
-  CLIP_BEFORE="$(clipboard -p 2>/dev/null || true)"
-  test "$CLIP_BEFORE" = "$EXPECTED_PW"
+  # Ensure Passwords window is active, then send native Haiku B_COPY via hey.
+  # Note: RenkuSurfaceView handles B_COPY without a scripting reply, so hey exits non-zero (|| true).
+  hey "$SIG" set Active of Window 0 to true >/dev/null 2>&1 || true
+  sleep 0.2
+  hey "$SIG" let View 0 of Window 0 do COPY >/dev/null 2>&1 || true
+  CLIP_BEFORE=""
+  for _ in $(seq 1 15); do
+    CLIP_BEFORE="$(clipboard -p 2>/dev/null || true)"
+    [ -n "$CLIP_BEFORE" ] && break
+    sleep 0.2
+  done
+  if [ "$CLIP_BEFORE" != "$EXPECTED_PW" ]; then
+    echo "Case 9 fail: clipboard mismatch after hey COPY (clip_len=${#CLIP_BEFORE}, expected_len=${#EXPECTED_PW})" >&2
+    return 1
+  fi
 
   # Trigger Control Center quick-lock widget -> must lock live GUI AND wipe be_clipboard!
   W_OUT="$(/boot/system/add-ons/RenkuShell/ControlCenter/renku-passwords-widget --settings-dir "$WORK/state" --action toggle)"
-  echo "$W_OUT" | grep -q '"active":false'
+  if ! echo "$W_OUT" | grep -q '"active":false'; then
+    echo "Case 9 fail: widget toggle did not report active=false: $W_OUT" >&2
+    return 1
+  fi
 
   wait_marker "$WORK/markers/m_lock_locked.txt" 15
-  grep -q "unlocked=false" "$WORK/markers/m_lock_locked.txt"
+  if ! grep -q "unlocked=false" "$WORK/markers/m_lock_locked.txt"; then
+    echo "Case 9 fail: GUI did not report unlocked=false: $(cat "$WORK/markers/m_lock_locked.txt")" >&2
+    return 1
+  fi
 
   CLIP_AFTER="$(clipboard -p 2>/dev/null || true)"
-  test -z "$CLIP_AFTER"
+  if [ -n "$CLIP_AFTER" ]; then
+    echo "Case 9 fail: clipboard was not cleared after quick-lock (remaining_len=${#CLIP_AFTER})" >&2
+    return 1
+  fi
 
   wait "$PID" 2>/dev/null || true
 }
