@@ -103,3 +103,14 @@ Unlocked · {vault} ({n} items)	Passwords		ロック解除中 · {vault} ({n}件
 Locked · Open Passwords to unlock your vault	Passwords		ロック中 · パスワードを開いてボールトをロック解除
 KeePass KDBX 4 vault, 2FA verification codes, SSH keys & audit	Passwords		KeePass KDBX 4ボールト、2FA確認コード、SSH鍵、監査
 Passwords vault locked.	Passwords		パスワードボールトをロックしました。
+Permanently delete '{title}'? This cannot be undone.	Passwords		「{title}」を完全に削除しますか？この操作は元に戻せません。
+Type	Passwords		種類
+Login	Passwords		ログイン
+Note	Passwords		メモ
+Length	Passwords		長さ
+Words	Passwords		単語数
+Symbols	Passwords		記号
+Digits	Passwords		数字
+No Ambiguous	Passwords		紛らわしい文字を除く
+Capitalize	Passwords		大文字化
+Include Number	Passwords		数字を含める

@@ -103,3 +103,14 @@ Unlocked · {vault} ({n} items)	Passwords		Entsperrt · {vault} ({n} Einträge)
 Locked · Open Passwords to unlock your vault	Passwords		Gesperrt · Passwörter öffnen, um Ihren Tresor zu entsperren
 KeePass KDBX 4 vault, 2FA verification codes, SSH keys & audit	Passwords		KeePass-KDBX-4-Tresor, 2FA-Codes, SSH-Schlüssel & Prüfung
 Passwords vault locked.	Passwords		Passwort-Tresor gesperrt.
+Permanently delete '{title}'? This cannot be undone.	Passwords		„{title}“ endgültig löschen? Dies kann nicht rückgängig gemacht werden.
+Type	Passwords		Typ
+Login	Passwords		Anmeldung
+Note	Passwords		Notiz
+Length	Passwords		Länge
+Words	Passwords		Wörter
+Symbols	Passwords		Symbole
+Digits	Passwords		Ziffern
+No Ambiguous	Passwords		Keine mehrdeutigen
+Capitalize	Passwords		Großschreiben
+Include Number	Passwords		Zahl einschließen

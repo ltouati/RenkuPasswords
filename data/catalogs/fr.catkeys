@@ -103,3 +103,14 @@ Unlocked · {vault} ({n} items)	Passwords		Déverrouillé · {vault} ({n} élém
 Locked · Open Passwords to unlock your vault	Passwords		Verrouillé · Ouvrez Mots de passe pour déverrouiller votre coffre
 KeePass KDBX 4 vault, 2FA verification codes, SSH keys & audit	Passwords		Coffre KeePass KDBX 4, codes 2FA, clés SSH et audit
 Passwords vault locked.	Passwords		Coffre Mots de passe verrouillé.
+Permanently delete '{title}'? This cannot be undone.	Passwords		Supprimer définitivement « {title} » ? Cette action est irréversible.
+Type	Passwords		Type
+Login	Passwords		Identifiant
+Note	Passwords		Note
+Length	Passwords		Longueur
+Words	Passwords		Mots
+Symbols	Passwords		Symboles
+Digits	Passwords		Chiffres
+No Ambiguous	Passwords		Sans ambigus
+Capitalize	Passwords		Majuscules
+Include Number	Passwords		Inclure un chiffre

@@ -103,3 +103,14 @@ Unlocked · {vault} ({n} items)	Passwords		Unlocked · {vault} ({n} items)
 Locked · Open Passwords to unlock your vault	Passwords		Locked · Open Passwords to unlock your vault
 KeePass KDBX 4 vault, 2FA verification codes, SSH keys & audit	Passwords		KeePass KDBX 4 vault, 2FA verification codes, SSH keys & audit
 Passwords vault locked.	Passwords		Passwords vault locked.
+Permanently delete '{title}'? This cannot be undone.	Passwords		Permanently delete '{title}'? This cannot be undone.
+Type	Passwords		Type
+Login	Passwords		Login
+Note	Passwords		Note
+Length	Passwords		Length
+Words	Passwords		Words
+Symbols	Passwords		Symbols
+Digits	Passwords		Digits
+No Ambiguous	Passwords		No Ambiguous
+Capitalize	Passwords		Capitalize
+Include Number	Passwords		Include Number

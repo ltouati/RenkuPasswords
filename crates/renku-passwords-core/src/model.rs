@@ -21,6 +21,7 @@ pub enum EntryKind {
     Login,
     SshKey,
     ApiToken,
+    Note,
 }
 
 impl EntryKind {
@@ -29,6 +30,7 @@ impl EntryKind {
             Self::Login => "login",
             Self::SshKey => "ssh_key",
             Self::ApiToken => "api_token",
+            Self::Note => "note",
         }
     }
 
@@ -36,6 +38,7 @@ impl EntryKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "ssh_key" | "ssh" => Self::SshKey,
             "api_token" | "api" | "token" => Self::ApiToken,
+            "note" | "secure_note" => Self::Note,
             _ => Self::Login,
         }
     }
@@ -552,5 +555,11 @@ mod tests {
             .collect();
         assert_eq!(gh_hits.len(), 1);
         assert_eq!(gh_hits[0].domain_display(), "github.com");
+
+        assert_eq!(EntryKind::parse(EntryKind::Login.as_str()), EntryKind::Login);
+        assert_eq!(EntryKind::parse(EntryKind::SshKey.as_str()), EntryKind::SshKey);
+        assert_eq!(EntryKind::parse(EntryKind::ApiToken.as_str()), EntryKind::ApiToken);
+        assert_eq!(EntryKind::parse(EntryKind::Note.as_str()), EntryKind::Note);
+        assert_eq!(EntryKind::parse("secure_note"), EntryKind::Note);
     }
 }

@@ -19,7 +19,7 @@ use crate::icons::{PwIcon, ServiceBrand, pw_icon_image};
 use gpui::{
     ClipboardItem, Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, img, px, rgb,
+    StatefulInteractiveElement, Styled, Window, div, img, prelude::FluentBuilder, px, rgb,
 };
 use renku_kit::menu_bar::{MenuBarState, TopMenu};
 use renku_kit::theme::lerp_color;
@@ -85,12 +85,20 @@ enum ActiveField {
     EditNotes,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuditFilter {
+    Weak,
+    Reused,
+    MissingTotp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveModal {
     None,
     Generator,
     Audit,
     EditItem { editing_id: Option<String> },
+    ConfirmPurge { entry_id: String, title: String },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -157,6 +165,7 @@ pub struct PasswordsView {
     // Navigation & selection
     category: CategoryFilter,
     selected_group: Option<String>,
+    audit_filter: Option<AuditFilter>,
     search_query: String,
     selected_entry_id: Option<String>,
     reveal_password: bool,
@@ -275,6 +284,7 @@ impl PasswordsView {
             last_known_lock_seq,
             category: CategoryFilter::All,
             selected_group: None,
+            audit_filter: None,
             search_query: String::new(),
             selected_entry_id,
             reveal_password: false,
@@ -365,7 +375,10 @@ impl PasswordsView {
             E2eAction::ClearField => {
                 match self.active_field {
                     ActiveField::MasterPassword => self.master_input.clear(),
-                    ActiveField::Search => self.search_query.clear(),
+                    ActiveField::Search => {
+                        self.search_query.clear();
+                        self.ensure_valid_selection();
+                    }
                     ActiveField::EditTitle => self.draft.title.clear(),
                     ActiveField::EditUser => self.draft.username.clear(),
                     ActiveField::EditPassword => self.draft.password.clear(),
@@ -404,12 +417,17 @@ impl PasswordsView {
                         ActiveModal::Generator => "generator",
                         ActiveModal::Audit => "audit",
                         ActiveModal::EditItem { .. } => "edit_item",
+                        ActiveModal::ConfirmPurge { .. } => "confirm_purge",
                     };
                     let entries = self.vault.as_ref().map_or(0, Vault::active_count);
+                    let deleted = self.vault.as_ref().map_or(0, Vault::deleted_count);
+                    let visible = self.filtered_entries().len();
                     let content = format!(
-                        "unlocked={} entries={} modal={} err={}\n",
+                        "unlocked={} entries={} deleted={} visible={} modal={} err={}\n",
                         self.unlocked,
                         entries,
+                        deleted,
+                        visible,
                         modal_name,
                         self.unlock_error.is_some()
                     );
@@ -430,9 +448,15 @@ impl PasswordsView {
                     self.context_menu = None;
                 } else if in_modal {
                     self.close_modal();
-                } else if !self.search_query.is_empty() {
+                } else if !self.search_query.is_empty() || self.active_field == ActiveField::Search {
                     self.search_query.clear();
+                    self.active_field = ActiveField::None;
                     self.ensure_valid_selection();
+                    self.rebuild_menus();
+                } else if self.audit_filter.is_some() {
+                    self.audit_filter = None;
+                    self.ensure_valid_selection();
+                    self.rebuild_menus();
                 }
                 cx.notify();
             }
@@ -458,28 +482,39 @@ impl PasswordsView {
                 self.active_field = EDIT_FIELDS[next];
                 cx.notify();
             }
-            "enter" | "return" => match self.active_field {
-                ActiveField::MasterPassword => self.unlock_vault(cx),
-                ActiveField::EditTitle
-                | ActiveField::EditUser
-                | ActiveField::EditPassword
-                | ActiveField::EditUrl
-                | ActiveField::EditTotp
-                | ActiveField::EditApiToken => self.commit_edit_draft(cx),
-                ActiveField::EditNotes => {
-                    self.insert_into_active_field("\n");
-                    cx.notify();
+            "enter" | "return" => {
+                if matches!(self.modal, ActiveModal::ConfirmPurge { .. }) {
+                    self.confirm_purge_selected(cx);
+                } else {
+                    match self.active_field {
+                        ActiveField::MasterPassword => self.unlock_vault(cx),
+                        ActiveField::EditTitle
+                        | ActiveField::EditUser
+                        | ActiveField::EditPassword
+                        | ActiveField::EditUrl
+                        | ActiveField::EditTotp
+                        | ActiveField::EditApiToken => self.commit_edit_draft(cx),
+                        ActiveField::EditNotes => {
+                            self.insert_into_active_field("\n");
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
                 }
-                _ => {}
-            },
+            }
             "backspace" => {
                 self.backspace_active_field();
                 if self.active_field == ActiveField::Search {
                     self.ensure_valid_selection();
+                    self.rebuild_menus();
                 }
                 cx.notify();
             }
-            "up" | "down" if self.active_field == ActiveField::None && self.unlocked && !in_modal => {
+            "up" | "down"
+                if matches!(self.active_field, ActiveField::None | ActiveField::Search)
+                    && self.unlocked
+                    && !in_modal =>
+            {
                 let ids: Vec<String> = self
                     .filtered_entries()
                     .into_iter()
@@ -671,7 +706,9 @@ impl PasswordsView {
 
         let vault_items = vec![
             (
-                MenuItem::action(self.tr("Password Generator…")).with_shortcut("Alt+G"),
+                MenuItem::action(self.tr("Password Generator…"))
+                    .with_shortcut("Alt+G")
+                    .with_enabled(unlocked),
                 Some(PwCmd::OpenGenerator),
             ),
             (
@@ -740,10 +777,24 @@ impl PasswordsView {
         let Some(vault) = self.vault.as_ref() else {
             return Vec::new();
         };
+        let audit_ids: Option<Vec<String>> = self.audit_filter.map(|af| {
+            let report = vault.audit();
+            match af {
+                AuditFilter::Weak => report.weak_entry_ids,
+                AuditFilter::Reused => report.reused_entry_ids,
+                AuditFilter::MissingTotp => report.missing_totp_ids,
+            }
+        });
         vault
             .entries
             .iter()
             .filter(|e| {
+                if let Some(ref ids) = audit_ids {
+                    let id = e.id_hex();
+                    if !ids.iter().any(|x| x == &id) {
+                        return false;
+                    }
+                }
                 e.matches_filter(
                     self.category,
                     self.selected_group.as_deref(),
@@ -859,6 +910,7 @@ impl PasswordsView {
         self.gen_preview.clear();
         self.unlocked = false;
         self.selected_entry_id = None;
+        self.audit_filter = None;
         self.reveal_password = false;
         self.reveal_api_token = false;
         self.reveal_edit_secrets = false;
@@ -1136,16 +1188,19 @@ impl PasswordsView {
                 }
             }
             PwCmd::PurgeSelected => {
-                if let Some(id) = self.selected_entry_id.clone() {
-                    if let Some(vault) = self.vault.as_mut() {
-                        if let Some(e) = vault.find_by_id_mut(&id) {
-                            e.zeroize_secrets();
-                        }
-                        vault.purge_deleted(&id);
-                    }
-                    self.persist_vault_if_writable();
-                    self.ensure_valid_selection();
-                    self.rebuild_menus();
+                if let Some(id) = self.selected_entry_id.clone()
+                    && let Some(title) = self
+                        .vault
+                        .as_ref()
+                        .and_then(|v| v.find_by_id(&id))
+                        .filter(|e| e.deleted)
+                        .map(|e| e.title.clone())
+                {
+                    self.modal = ActiveModal::ConfirmPurge {
+                        entry_id: id,
+                        title,
+                    };
+                    self.active_field = ActiveField::None;
                     cx.notify();
                 }
             }
@@ -1156,9 +1211,11 @@ impl PasswordsView {
                 }
             }
             PwCmd::OpenGenerator => {
-                self.regenerate_preview();
-                self.modal = ActiveModal::Generator;
-                cx.notify();
+                if self.unlocked {
+                    self.regenerate_preview();
+                    self.modal = ActiveModal::Generator;
+                    cx.notify();
+                }
             }
             PwCmd::FilterAll => self.set_category(CategoryFilter::All, cx),
             PwCmd::FilterTotp => self.set_category(CategoryFilter::Totp, cx),
@@ -1168,8 +1225,45 @@ impl PasswordsView {
         }
     }
 
+    fn confirm_purge_selected(&mut self, cx: &mut Context<Self>) {
+        let ActiveModal::ConfirmPurge { entry_id, .. } = self.modal.clone() else {
+            return;
+        };
+        if let Some(vault) = self.vault.as_mut() {
+            if let Some(e) = vault.find_by_id_mut(&entry_id) {
+                e.zeroize_secrets();
+            }
+            vault.purge_deleted(&entry_id);
+        }
+        self.close_modal();
+        self.persist_vault_if_writable();
+        self.ensure_valid_selection();
+        self.rebuild_menus();
+        cx.notify();
+    }
+
+    fn apply_audit_filter(&mut self, filter: AuditFilter, cx: &mut Context<Self>) {
+        self.category = CategoryFilter::All;
+        self.selected_group = None;
+        self.search_query.clear();
+        self.audit_filter = Some(filter);
+        self.close_modal();
+        self.ensure_valid_selection();
+        self.rebuild_menus();
+        cx.notify();
+    }
+
+    fn edit_modal_title(&self, editing_id: Option<&str>) -> String {
+        if editing_id.is_some() {
+            self.tr("Edit Item…").trim_end_matches('…').to_string()
+        } else {
+            self.tr("New Item…").trim_end_matches('…').to_string()
+        }
+    }
+
     fn set_category(&mut self, cat: CategoryFilter, cx: &mut Context<Self>) {
         self.category = cat;
+        self.audit_filter = None;
         if cat == CategoryFilter::RecentlyDeleted {
             self.selected_group = None;
         }
@@ -1207,6 +1301,7 @@ impl PasswordsView {
         }
 
         if cmd_mod {
+            let nav_ready = self.unlocked && !in_modal && self.active_field == ActiveField::None;
             match key {
                 "q" => self.dispatch_cmd(PwCmd::Quit, cx),
                 "l" if self.unlocked => self.dispatch_cmd(PwCmd::LockVault, cx),
@@ -1216,25 +1311,27 @@ impl PasswordsView {
                     {
                         let zero_text = Zeroizing::new(text);
                         self.insert_into_active_field(&zero_text);
+                        if self.active_field == ActiveField::Search {
+                            self.ensure_valid_selection();
+                            self.rebuild_menus();
+                        }
                         cx.notify();
                     }
                 }
-                "n" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::NewItem, cx),
-                "g" if !in_modal => self.dispatch_cmd(PwCmd::OpenGenerator, cx),
-                "s" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::SaveVault, cx),
-                "e" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::EditSelected, cx),
-                "c" if self.unlocked && !in_modal && self.active_field == ActiveField::None => {
-                    self.dispatch_cmd(PwCmd::CopyPass, cx);
-                }
-                "t" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::CopyTotp, cx),
+                "n" if nav_ready => self.dispatch_cmd(PwCmd::NewItem, cx),
+                "g" if nav_ready => self.dispatch_cmd(PwCmd::OpenGenerator, cx),
+                "s" if nav_ready => self.dispatch_cmd(PwCmd::SaveVault, cx),
+                "e" if nav_ready => self.dispatch_cmd(PwCmd::EditSelected, cx),
+                "c" if nav_ready => self.dispatch_cmd(PwCmd::CopyPass, cx),
+                "t" if nav_ready => self.dispatch_cmd(PwCmd::CopyTotp, cx),
                 "f" if self.unlocked && !in_modal => {
                     self.active_field = ActiveField::Search;
                     cx.notify();
                 }
-                "1" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::FilterAll, cx),
-                "2" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::FilterTotp, cx),
-                "3" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::FilterSsh, cx),
-                "4" if self.unlocked && !in_modal => self.dispatch_cmd(PwCmd::FilterApi, cx),
+                "1" if nav_ready => self.dispatch_cmd(PwCmd::FilterAll, cx),
+                "2" if nav_ready => self.dispatch_cmd(PwCmd::FilterTotp, cx),
+                "3" if nav_ready => self.dispatch_cmd(PwCmd::FilterSsh, cx),
+                "4" if nav_ready => self.dispatch_cmd(PwCmd::FilterApi, cx),
                 _ => {}
             }
             // Never allow command chords to fall through and bleed characters into inputs!
@@ -1391,7 +1488,7 @@ impl Render for PasswordsView {
         );
 
         // 2. Icon-free Top Toolbar
-        let search_focused = self.active_field == ActiveField::Search;
+        let search_focused = self.unlocked && self.active_field == ActiveField::Search;
         let search_text = if self.search_query.is_empty() {
             self.tr("Search passwords…").to_string()
         } else {
@@ -1403,16 +1500,23 @@ impl Render for PasswordsView {
             .h(px(s(28.0)))
             .px(px(s(9.0)))
             .rounded(px(6.0))
-            .bg(rgb(bg_card))
+            .bg(rgb(if self.unlocked {
+                bg_card
+            } else {
+                lerp_color(bg_toolbar, bg_card, 0.35)
+            }))
             .border_1()
             .border_color(rgb(if search_focused { accent_blue } else { border }))
             .flex()
             .items_center()
             .gap(px(6.0))
-            .cursor_text()
+            .when(self.unlocked, |d| d.cursor_text())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| {
+                    if !this.unlocked {
+                        return;
+                    }
                     this.active_field = ActiveField::Search;
                     cx.notify();
                 }),
@@ -1427,7 +1531,7 @@ impl Render for PasswordsView {
                     .flex_1()
                     .overflow_hidden()
                     .text_size(px(font_sz))
-                    .text_color(rgb(if self.search_query.is_empty() {
+                    .text_color(rgb(if !self.unlocked || self.search_query.is_empty() {
                         muted
                     } else {
                         fg
@@ -1477,12 +1581,14 @@ impl Render for PasswordsView {
                             .items_center()
                             .text_size(px(font_sz))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .cursor_pointer()
+                            .text_color(rgb(if self.unlocked { 0xFFFFFF } else { muted }))
+                            .when(self.unlocked, |d| d.cursor_pointer())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _w, cx| {
-                                    this.dispatch_cmd(PwCmd::NewItem, cx);
+                                    if this.unlocked {
+                                        this.dispatch_cmd(PwCmd::NewItem, cx);
+                                    }
                                 }),
                             )
                             .child(self.tr("+ New Item").to_string()),
@@ -1500,12 +1606,14 @@ impl Render for PasswordsView {
                             .items_center()
                             .text_size(px(font_sz))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(fg))
-                            .cursor_pointer()
+                            .text_color(rgb(if self.unlocked { fg } else { muted }))
+                            .when(self.unlocked, |d| d.cursor_pointer())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _w, cx| {
-                                    this.dispatch_cmd(PwCmd::OpenGenerator, cx);
+                                    if this.unlocked {
+                                        this.dispatch_cmd(PwCmd::OpenGenerator, cx);
+                                    }
                                 }),
                             )
                             .child(self.tr("Generate").to_string()),
@@ -1552,7 +1660,7 @@ impl Render for PasswordsView {
                             .text_size(px(font_sz))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(if self.unlocked { fg } else { muted }))
-                            .cursor_pointer()
+                            .when(self.unlocked, |d| d.cursor_pointer())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _w, cx| {
@@ -1692,12 +1800,42 @@ impl Render for PasswordsView {
             .child(body)
             .child(status_bar);
 
-        // Modal overlays (Generator / Audit / New-Edit Item)
+        // Modal overlays (Generator / Audit / New-Edit Item / ConfirmPurge)
         if self.modal != ActiveModal::None {
             root = root.child(self.render_modal(
                 bg_card, border, hairline, fg, muted, accent_blue, font_sz, small_sz, ui_scale,
                 dark, cx,
             ));
+        }
+
+        // Floating status / validation toast rendered AFTER pw-modal-backdrop so
+        // validation errors from commit_edit_draft remain visible above modals!
+        if let Some((ref msg, _)) = self.toast_msg {
+            let toast_bg = if dark { 0x262A34 } else { 0x1E2430 };
+            let toast_border = if dark { 0x4A5568 } else { 0x334155 };
+            root = root.child(
+                div()
+                    .id("pw-toast-banner")
+                    .absolute()
+                    .bottom(px(s(14.0)))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(s(14.0)))
+                            .py(px(s(7.0)))
+                            .rounded(px(8.0))
+                            .bg(rgb(toast_bg))
+                            .border_1()
+                            .border_color(rgb(toast_border))
+                            .text_size(px(small_sz))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(msg.clone()),
+                    ),
+            );
         }
 
         // Right-click context menu overlay (clamped to viewport bounds)
@@ -1730,7 +1868,9 @@ impl Render for PasswordsView {
                 ctx_items.push(MenuItem::action(self.tr("Purge Permanently")));
             }
             let ctx_ent = cx.entity().clone();
-            let dismiss_ent = cx.entity().clone();
+            let dismiss_left = cx.entity().clone();
+            let dismiss_right = cx.entity().clone();
+            let dismiss_middle = cx.entity().clone();
             root = root
                 .child(
                     div()
@@ -1740,7 +1880,21 @@ impl Render for PasswordsView {
                         .occlude()
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();
-                            dismiss_ent.update(cx, |v, cx| {
+                            dismiss_left.update(cx, |v, cx| {
+                                v.context_menu = None;
+                                cx.notify();
+                            });
+                        })
+                        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                            cx.stop_propagation();
+                            dismiss_right.update(cx, |v, cx| {
+                                v.context_menu = None;
+                                cx.notify();
+                            });
+                        })
+                        .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                            cx.stop_propagation();
+                            dismiss_middle.update(cx, |v, cx| {
                                 v.context_menu = None;
                                 cx.notify();
                             });
@@ -1947,6 +2101,7 @@ impl PasswordsView {
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _w, cx| {
                             this.category = CategoryFilter::All;
+                            this.audit_filter = None;
                             this.selected_group = Some(click_name.clone());
                             this.ensure_valid_selection();
                             this.rebuild_menus();
@@ -2090,6 +2245,49 @@ impl PasswordsView {
             .flex_col()
             .gap(px(1.0))
             .overflow_y_scroll();
+
+        if let Some(af) = self.audit_filter {
+            let af_label = match af {
+                AuditFilter::Weak => self.tr("Weak Passwords"),
+                AuditFilter::Reused => self.tr("Reused Passwords"),
+                AuditFilter::MissingTotp => self.tr("Missing 2FA"),
+            };
+            list = list.child(
+                div()
+                    .id("pw-audit-filter-clear")
+                    .mb(px(s(6.0)))
+                    .px(px(s(10.0)))
+                    .py(px(s(6.0)))
+                    .rounded(px(7.0))
+                    .bg(rgb(sel_bg))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _w, cx| {
+                            this.audit_filter = None;
+                            this.ensure_valid_selection();
+                            this.rebuild_menus();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(small_sz))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(fg))
+                            .child(af_label.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(small_sz))
+                            .text_color(rgb(sel_muted))
+                            .child("×"),
+                    ),
+            );
+        }
 
         if entries.is_empty() {
             list = list.child(
@@ -3089,6 +3287,335 @@ impl PasswordsView {
                         ("{bits}", &bits_str),
                     ],
                 );
+                let chip_bg = lerp_color(bg_card, border, 0.28);
+                let controls = if !self.gen_passphrase_mode {
+                    let cur_len = self.gen_pw_opts.length;
+                    let sym_on = self.gen_pw_opts.symbols;
+                    let dig_on = self.gen_pw_opts.digits;
+                    let no_ambig = self.gen_pw_opts.exclude_ambiguous;
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(s(8.0)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(small_sz))
+                                        .text_color(rgb(muted))
+                                        .child(self.tr("Length").to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(s(8.0)))
+                                        .child(
+                                            div()
+                                                .id("gen-len-dec")
+                                                .w(px(s(26.0)))
+                                                .h(px(s(24.0)))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(chip_bg))
+                                                .border_1()
+                                                .border_color(rgb(border))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(font_sz))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(fg))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        this.gen_pw_opts.length = this
+                                                            .gen_pw_opts
+                                                            .length
+                                                            .saturating_sub(1)
+                                                            .max(8);
+                                                        this.regenerate_preview();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("-"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(s(32.0)))
+                                                .flex()
+                                                .justify_center()
+                                                .text_size(px(font_sz))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(fg))
+                                                .child(cur_len.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("gen-len-inc")
+                                                .w(px(s(26.0)))
+                                                .h(px(s(24.0)))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(chip_bg))
+                                                .border_1()
+                                                .border_color(rgb(border))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(font_sz))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(fg))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        this.gen_pw_opts.length =
+                                                            (this.gen_pw_opts.length + 1).min(128);
+                                                        this.regenerate_preview();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("+"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(s(6.0)))
+                                .child(
+                                    div()
+                                        .id("gen-opt-symbols")
+                                        .h(px(s(24.0)))
+                                        .px(px(s(9.0)))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(if sym_on { accent_blue } else { chip_bg }))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(small_sz))
+                                        .text_color(rgb(if sym_on { 0xFFFFFF } else { fg }))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _w, cx| {
+                                                let o = &mut this.gen_pw_opts;
+                                                if !o.symbols
+                                                    || o.lowercase
+                                                    || o.uppercase
+                                                    || o.digits
+                                                {
+                                                    o.symbols = !o.symbols;
+                                                    this.regenerate_preview();
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                        .child(self.tr("Symbols").to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .id("gen-opt-digits")
+                                        .h(px(s(24.0)))
+                                        .px(px(s(9.0)))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(if dig_on { accent_blue } else { chip_bg }))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(small_sz))
+                                        .text_color(rgb(if dig_on { 0xFFFFFF } else { fg }))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _w, cx| {
+                                                let o = &mut this.gen_pw_opts;
+                                                if !o.digits
+                                                    || o.lowercase
+                                                    || o.uppercase
+                                                    || o.symbols
+                                                {
+                                                    o.digits = !o.digits;
+                                                    this.regenerate_preview();
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                        .child(self.tr("Digits").to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .id("gen-opt-no-ambig")
+                                        .h(px(s(24.0)))
+                                        .px(px(s(9.0)))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(if no_ambig { accent_blue } else { chip_bg }))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(small_sz))
+                                        .text_color(rgb(if no_ambig { 0xFFFFFF } else { fg }))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _w, cx| {
+                                                this.gen_pw_opts.exclude_ambiguous =
+                                                    !this.gen_pw_opts.exclude_ambiguous;
+                                                this.regenerate_preview();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(self.tr("No Ambiguous").to_string()),
+                                ),
+                        )
+                } else {
+                    let cur_words = self.gen_phrase_opts.words;
+                    let cap_on = self.gen_phrase_opts.capitalize;
+                    let num_on = self.gen_phrase_opts.include_number;
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(s(8.0)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(small_sz))
+                                        .text_color(rgb(muted))
+                                        .child(self.tr("Words").to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(s(8.0)))
+                                        .child(
+                                            div()
+                                                .id("gen-words-dec")
+                                                .w(px(s(26.0)))
+                                                .h(px(s(24.0)))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(chip_bg))
+                                                .border_1()
+                                                .border_color(rgb(border))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(font_sz))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(fg))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        this.gen_phrase_opts.words = this
+                                                            .gen_phrase_opts
+                                                            .words
+                                                            .saturating_sub(1)
+                                                            .max(3);
+                                                        this.regenerate_preview();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("-"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(s(32.0)))
+                                                .flex()
+                                                .justify_center()
+                                                .text_size(px(font_sz))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(fg))
+                                                .child(cur_words.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("gen-words-inc")
+                                                .w(px(s(26.0)))
+                                                .h(px(s(24.0)))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(chip_bg))
+                                                .border_1()
+                                                .border_color(rgb(border))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(font_sz))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(fg))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        this.gen_phrase_opts.words =
+                                                            (this.gen_phrase_opts.words + 1)
+                                                                .min(12);
+                                                        this.regenerate_preview();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("+"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(s(6.0)))
+                                .child(
+                                    div()
+                                        .id("gen-opt-cap")
+                                        .h(px(s(24.0)))
+                                        .px(px(s(9.0)))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(if cap_on { accent_blue } else { chip_bg }))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(small_sz))
+                                        .text_color(rgb(if cap_on { 0xFFFFFF } else { fg }))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _w, cx| {
+                                                this.gen_phrase_opts.capitalize =
+                                                    !this.gen_phrase_opts.capitalize;
+                                                this.regenerate_preview();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(self.tr("Capitalize").to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .id("gen-opt-num")
+                                        .h(px(s(24.0)))
+                                        .px(px(s(9.0)))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(if num_on { accent_blue } else { chip_bg }))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(small_sz))
+                                        .text_color(rgb(if num_on { 0xFFFFFF } else { fg }))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _w, cx| {
+                                                this.gen_phrase_opts.include_number =
+                                                    !this.gen_phrase_opts.include_number;
+                                                this.regenerate_preview();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(self.tr("Include Number").to_string()),
+                                ),
+                        )
+                };
                 div()
                     .w(px(s(440.0)))
                     .p(px(s(20.0)))
@@ -3119,7 +3646,7 @@ impl PasswordsView {
                                     .bg(rgb(if !self.gen_passphrase_mode {
                                         accent_blue
                                     } else {
-                                        lerp_color(bg_card, border, 0.28)
+                                        chip_bg
                                     }))
                                     .flex()
                                     .items_center()
@@ -3150,7 +3677,7 @@ impl PasswordsView {
                                     .bg(rgb(if self.gen_passphrase_mode {
                                         accent_blue
                                     } else {
-                                        lerp_color(bg_card, border, 0.28)
+                                        chip_bg
                                     }))
                                     .flex()
                                     .items_center()
@@ -3191,6 +3718,7 @@ impl PasswordsView {
                             .text_color(rgb(muted))
                             .child(strength_line),
                     )
+                    .child(controls)
                     .child(
                         div()
                             .flex()
@@ -3270,6 +3798,56 @@ impl PasswordsView {
                     .as_ref()
                     .map(Vault::audit)
                     .unwrap_or_default();
+                let row_bg = lerp_color(bg_card, self.theme.panel_bg, 0.45);
+                let audit_row = |id: &'static str,
+                                 label: String,
+                                 count: usize,
+                                 filter: AuditFilter,
+                                 cx: &mut Context<Self>| {
+                    let clickable = count > 0;
+                    div()
+                        .id(id)
+                        .h(px(s(34.0)))
+                        .px(px(s(12.0)))
+                        .rounded(px(8.0))
+                        .bg(rgb(row_bg))
+                        .border_1()
+                        .border_color(rgb(hairline))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .when(clickable, |d| d.cursor_pointer())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _w, cx| {
+                                if clickable {
+                                    this.apply_audit_filter(filter, cx);
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(font_sz))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(if clickable { fg } else { muted }))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .px(px(s(8.0)))
+                                .py(px(s(2.0)))
+                                .rounded(px(10.0))
+                                .bg(rgb(if clickable {
+                                    accent_blue
+                                } else {
+                                    lerp_color(bg_card, border, 0.25)
+                                }))
+                                .text_size(px(small_sz))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if clickable { 0xFFFFFF } else { muted }))
+                                .child(count.to_string()),
+                        )
+                };
                 div()
                     .w(px(s(420.0)))
                     .p(px(s(20.0)))
@@ -3291,37 +3869,28 @@ impl PasswordsView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(s(6.0)))
-                            .child(
-                                div()
-                                    .text_size(px(font_sz))
-                                    .text_color(rgb(fg))
-                                    .child(format!(
-                                        "{}: {}",
-                                        self.tr("Weak Passwords"),
-                                        report.weak_entry_ids.len()
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(font_sz))
-                                    .text_color(rgb(fg))
-                                    .child(format!(
-                                        "{}: {}",
-                                        self.tr("Reused Passwords"),
-                                        report.reused_entry_ids.len()
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(font_sz))
-                                    .text_color(rgb(fg))
-                                    .child(format!(
-                                        "{}: {}",
-                                        self.tr("Missing 2FA"),
-                                        report.missing_totp_ids.len()
-                                    )),
-                            ),
+                            .gap(px(s(8.0)))
+                            .child(audit_row(
+                                "audit-jump-weak",
+                                self.tr("Weak Passwords").to_string(),
+                                report.weak_entry_ids.len(),
+                                AuditFilter::Weak,
+                                cx,
+                            ))
+                            .child(audit_row(
+                                "audit-jump-reused",
+                                self.tr("Reused Passwords").to_string(),
+                                report.reused_entry_ids.len(),
+                                AuditFilter::Reused,
+                                cx,
+                            ))
+                            .child(audit_row(
+                                "audit-jump-missing-2fa",
+                                self.tr("Missing 2FA").to_string(),
+                                report.missing_totp_ids.len(),
+                                AuditFilter::MissingTotp,
+                                cx,
+                            )),
                     )
                     .child(
                         div()
@@ -3350,8 +3919,10 @@ impl PasswordsView {
                             ),
                     )
             }
-            ActiveModal::EditItem { .. } => {
+            ActiveModal::EditItem { editing_id } => {
+                let modal_title = self.edit_modal_title(editing_id.as_deref());
                 let field_bg = lerp_color(bg_card, self.theme.panel_bg, if dark { 0.45 } else { 0.35 });
+                let chip_bg = lerp_color(bg_card, border, 0.28);
                 let mask_or_show = |sec: &SecretString| {
                     if self.reveal_edit_secrets || sec.is_empty() {
                         sec.expose().to_string()
@@ -3368,7 +3939,7 @@ impl PasswordsView {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(2.0))
                         .child(
                             div()
                                 .text_size(px(small_sz))
@@ -3378,7 +3949,7 @@ impl PasswordsView {
                         .child(
                             div()
                                 .id(id)
-                                .h(px(s(30.0)))
+                                .h(px(s(28.0)))
                                 .px(px(s(9.0)))
                                 .rounded(px(6.0))
                                 .bg(rgb(field_bg))
@@ -3404,20 +3975,121 @@ impl PasswordsView {
                         )
                 };
 
+                let kind_specs = [
+                    ("ed-kind-login", self.tr("Login").to_string(), EntryKind::Login),
+                    ("ed-kind-api", self.tr("API Token").to_string(), EntryKind::ApiToken),
+                    ("ed-kind-ssh", self.tr("SSH Key").to_string(), EntryKind::SshKey),
+                    ("ed-kind-note", self.tr("Note").to_string(), EntryKind::Note),
+                ];
+                let mut kind_row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s(6.0)))
+                    .child(
+                        div()
+                            .w(px(s(48.0)))
+                            .text_size(px(small_sz))
+                            .text_color(rgb(muted))
+                            .child(self.tr("Type").to_string()),
+                    );
+                for (id, label, kind) in kind_specs {
+                    let active = self.draft.kind == kind;
+                    kind_row = kind_row.child(
+                        div()
+                            .id(id)
+                            .h(px(s(24.0)))
+                            .px(px(s(9.0)))
+                            .rounded(px(6.0))
+                            .bg(rgb(if active { accent_blue } else { chip_bg }))
+                            .flex()
+                            .items_center()
+                            .text_size(px(small_sz))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if active { 0xFFFFFF } else { fg }))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _w, cx| {
+                                    this.draft.kind = kind;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(label),
+                    );
+                }
+
+                let mut group_names: Vec<String> = self
+                    .vault
+                    .as_ref()
+                    .map(|v| v.groups.clone())
+                    .unwrap_or_else(|| vec!["Personal".to_string()]);
+                if !self.draft.vault_group.trim().is_empty()
+                    && !group_names
+                        .iter()
+                        .any(|g| g.eq_ignore_ascii_case(&self.draft.vault_group))
+                {
+                    group_names.push(self.draft.vault_group.clone());
+                }
+                let mut group_row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s(6.0)))
+                    .child(
+                        div()
+                            .w(px(s(48.0)))
+                            .text_size(px(small_sz))
+                            .text_color(rgb(muted))
+                            .child(self.tr("Vault").to_string()),
+                    );
+                for (idx, gname) in group_names.into_iter().enumerate() {
+                    let active = self.draft.vault_group.eq_ignore_ascii_case(&gname);
+                    let click_g = gname.clone();
+                    group_row = group_row.child(
+                        div()
+                            .id(SharedString::from(format!("ed-group-{idx}")))
+                            .h(px(s(24.0)))
+                            .px(px(s(9.0)))
+                            .rounded(px(6.0))
+                            .bg(rgb(if active { accent_blue } else { chip_bg }))
+                            .flex()
+                            .items_center()
+                            .text_size(px(small_sz))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if active { 0xFFFFFF } else { fg }))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _w, cx| {
+                                    this.draft.vault_group = click_g.clone();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(gname),
+                    );
+                }
+
                 let totp_label = self.tr_fmt(
                     "{label} (otpauth:// or Base32)",
                     &[("{label}", self.tr("Verification Code"))],
                 );
                 div()
                     .w(px(s(460.0)))
-                    .p(px(s(20.0)))
+                    .p(px(s(16.0)))
                     .rounded(px(12.0))
                     .bg(rgb(bg_card))
                     .border_1()
                     .border_color(rgb(border))
                     .flex()
                     .flex_col()
-                    .gap(px(s(9.0)))
+                    .gap(px(s(6.0)))
                     .child(
                         div()
                             .flex()
@@ -3428,7 +4100,7 @@ impl PasswordsView {
                                     .text_size(px((font_sz * 1.2).round()))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(fg))
-                                    .child(self.tr("Edit Item…").trim_end_matches('…').to_string()),
+                                    .child(modal_title),
                             )
                             .child(
                                 div()
@@ -3457,6 +4129,8 @@ impl PasswordsView {
                                     }),
                             ),
                     )
+                    .child(kind_row)
+                    .child(group_row)
                     .child(field(
                         "ed-title",
                         self.tr("Title").to_string(),
@@ -3510,7 +4184,7 @@ impl PasswordsView {
                         div()
                             .flex()
                             .justify_between()
-                            .pt(px(s(6.0)))
+                            .pt(px(s(4.0)))
                             .child(
                                 div()
                                     .id("ed-gen-ssh")
@@ -3554,6 +4228,12 @@ impl PasswordsView {
                                                 this.draft.ssh_public_key = pair.public_key_openssh;
                                                 this.draft.ssh_private_key = pair.private_key_pem;
                                                 this.draft.ssh_fingerprint = pair.fingerprint_sha256;
+                                                if matches!(
+                                                    this.draft.kind,
+                                                    EntryKind::Login | EntryKind::Note
+                                                ) {
+                                                    this.draft.kind = EntryKind::SshKey;
+                                                }
                                                 let msg = this
                                                     .tr("Generated Ed25519 SSH keypair.")
                                                     .to_string();
@@ -3611,6 +4291,85 @@ impl PasswordsView {
                                             )
                                             .child(self.tr("Save").to_string()),
                                     ),
+                            ),
+                    )
+            }
+            ActiveModal::ConfirmPurge { title, .. } => {
+                let danger_bg = if dark { 0xB42318 } else { 0xD92D20 };
+                let body_msg = self.tr_fmt(
+                    "Permanently delete '{title}'? This cannot be undone.",
+                    &[("{title}", title.as_str())],
+                );
+                div()
+                    .w(px(s(400.0)))
+                    .p(px(s(20.0)))
+                    .rounded(px(12.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(14.0)))
+                    .child(
+                        div()
+                            .text_size(px((font_sz * 1.2).round()))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(fg))
+                            .child(self.tr("Purge Permanently").to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(font_sz))
+                            .text_color(rgb(muted))
+                            .child(body_msg),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .id("purge-cancel")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(12.0)))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.close_modal();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Cancel").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("purge-confirm")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(14.0)))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(danger_bg))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.confirm_purge_selected(cx);
+                                        }),
+                                    )
+                                    .child(self.tr("Purge Permanently").to_string()),
                             ),
                     )
             }
@@ -3716,6 +4475,137 @@ fn parse_e2e_actions(script: &str) -> Vec<E2eAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{
+        AppContext, Application, Bounds, Keystroke, Modifiers, MouseMoveEvent, MouseUpEvent,
+        PlatformInput, Point, WindowBounds, WindowOptions, size,
+    };
+    use gpui_renku::RenkuPlatform;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn mouse_down(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        })
+    }
+
+    #[allow(dead_code)]
+    fn mouse_up(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        })
+    }
+
+    #[allow(dead_code)]
+    fn mouse_move(pressed: Option<MouseButton>, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: Point::new(px(x), px(y)),
+            pressed_button: pressed,
+            modifiers: Modifiers::default(),
+        })
+    }
+
+    fn key_down(key: &str) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: key.to_string(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    fn key_char(ch: &str) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: ch.to_ascii_lowercase(),
+                key_char: Some(ch.to_string()),
+            },
+            is_held: false,
+            prefer_character_input: true,
+        })
+    }
+
+    fn key_cmd(key: &str) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+                key: key.to_string(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    fn create_test_kdbx_vault(tag: &str) -> (PathBuf, PathBuf, SecretString) {
+        let tmp = std::env::temp_dir().join(format!(
+            "renku_pw_ui_test_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let vault_path = tmp.join("TestVault.kdbx");
+        let state_dir = tmp.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let master = SecretString::new("Master-Test-Pass!2026");
+
+        let mut v = Vault::new("TestVault");
+        v.path = Some(vault_path.clone());
+
+        let mut gh = VaultEntry::new("GitHub").unwrap();
+        gh.username = "alexdev".to_string();
+        gh.password = SecretString::new("Strong#Pass-94!Harbor");
+        gh.url = "https://github.com".to_string();
+        gh.totp_uri = SecretString::new(
+            "otpauth://totp/GitHub:alexdev?secret=JBSWY3DPEHPK3PXP&issuer=GitHub",
+        );
+        let pair = generate_ed25519_keypair("alex@renkuos").unwrap();
+        gh.ssh_key_name = "id_ed25519_gh.pub".to_string();
+        gh.ssh_public_key = pair.public_key_openssh;
+        gh.ssh_private_key = pair.private_key_pem;
+        gh.ssh_fingerprint = pair.fingerprint_sha256;
+        gh.vault_group = "Personal".to_string();
+        v.add_entry(gh);
+
+        let mut cf = VaultEntry::new("Cloudflare").unwrap();
+        cf.username = "ops@renkuos.org".to_string();
+        cf.password = SecretString::new("password123"); // Weak!
+        cf.url = "https://dash.cloudflare.com".to_string();
+        cf.api_token = SecretString::new("cf_live_test_token_123456");
+        cf.kind = EntryKind::ApiToken;
+        cf.vault_group = "RenkuOS Infra".to_string();
+        v.add_entry(cf);
+
+        let mut dup1 = VaultEntry::new("Staging Web").unwrap();
+        dup1.username = "staging".to_string();
+        dup1.password = SecretString::new("Reused-Secret-Pass-99!");
+        dup1.vault_group = "Work".to_string();
+        v.add_entry(dup1);
+
+        let mut dup2 = VaultEntry::new("Staging Admin").unwrap();
+        dup2.username = "admin".to_string();
+        dup2.password = SecretString::new("Reused-Secret-Pass-99!");
+        dup2.vault_group = "Work".to_string();
+        v.add_entry(dup2);
+
+        save_vault_file(&vault_path, &v, &master, KdbxSaveOptions::fast_for_tests()).unwrap();
+        (tmp, vault_path, master)
+    }
 
     #[test]
     fn parses_e2e_action_script_safely() {
@@ -3744,5 +4634,771 @@ mod tests {
         assert_eq!(actions[7], E2eAction::Key("tab".to_string()));
         assert_eq!(actions[8], E2eAction::WaitLocked(5000));
         assert_eq!(actions[9], E2eAction::Marker("/tmp/m1".to_string()));
+    }
+
+    #[test]
+    fn locked_toolbar_guard_and_unlock_lock_lifecycle() {
+        let (tmp, vault_path, master) = create_test_kdbx_vault("locked_guard");
+        let state_dir = tmp.join("state");
+        let platform = RenkuPlatform::new_headless_software(2);
+        let passed = Rc::new(Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1040.0), px(640.0)), cx);
+            let cfg = PasswordsLaunchConfig {
+                vault_path: Some(vault_path),
+                settings_dir: Some(state_dir),
+                e2e_actions_path: None,
+                demo_mode: false,
+                start_locked: true,
+            };
+            let passed_win = passed_app.clone();
+            let master_str = master.expose().to_string();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| PasswordsView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                draw(cx);
+
+                // Clicking pw-search-box, + New Item, Generate, and Lock while locked must be ignored
+                dispatch(cx, mouse_down(MouseButton::Left, 140.0, 44.0));
+                dispatch(cx, mouse_down(MouseButton::Left, 745.0, 44.0));
+                dispatch(cx, mouse_down(MouseButton::Left, 840.0, 44.0));
+                dispatch(cx, mouse_down(MouseButton::Left, 1000.0, 44.0));
+                dispatch(cx, key_cmd("g"));
+                dispatch(cx, key_cmd("n"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(!view.unlocked);
+                    assert_eq!(view.modal, ActiveModal::None);
+                    assert_eq!(
+                        view.active_field,
+                        ActiveField::MasterPassword,
+                        "locked toolbar interactions must never steal MasterPassword focus"
+                    );
+                });
+
+                // Wrong password produces unlock_error
+                for ch in "wrong".chars() {
+                    dispatch(cx, key_char(&ch.to_string()));
+                }
+                dispatch(cx, key_down("enter"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(!view.unlocked);
+                    assert!(view.unlock_error.is_some());
+                    view.master_input.clear();
+                });
+
+                // Valid master password unlocks real KDBX 4 vault
+                for ch in master_str.chars() {
+                    dispatch(cx, key_char(&ch.to_string()));
+                }
+                dispatch(cx, key_down("enter"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(view.unlocked);
+                    assert!(view.unlock_error.is_none());
+                    assert_eq!(view.vault.as_ref().unwrap().active_count(), 4);
+                });
+                draw(cx);
+
+                // Copy password to clipboard, then Lock -> wipes secrets & clipboard
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.dispatch_cmd(PwCmd::CopyPass, cx);
+                });
+                let clip_before = cx
+                    .update(|cx| cx.read_from_clipboard().and_then(|c| c.text()))
+                    .unwrap_or_default();
+                assert_eq!(clip_before, "Strong#Pass-94!Harbor");
+
+                dispatch(cx, key_cmd("l"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(!view.unlocked);
+                    assert!(view.vault.is_none());
+                    assert!(view.master_password.is_none());
+                    assert_eq!(view.active_field, ActiveField::MasterPassword);
+                });
+                let clip_after = cx
+                    .update(|cx| cx.read_from_clipboard().and_then(|c| c.text()))
+                    .unwrap_or_default();
+                assert_eq!(clip_after, "");
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn full_crud_edit_modal_ssh_kind_validation_toast_and_confirm_purge_persistence() {
+        let (tmp, vault_path, master) = create_test_kdbx_vault("full_crud");
+        let state_dir = tmp.join("state");
+        let vault_path_verify = vault_path.clone();
+        let master_verify = master.clone();
+        let platform = RenkuPlatform::new_headless_software(2);
+        let passed = Rc::new(Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1040.0), px(640.0)), cx);
+            let cfg = PasswordsLaunchConfig {
+                vault_path: Some(vault_path),
+                settings_dir: Some(state_dir),
+                e2e_actions_path: None,
+                demo_mode: false,
+                start_locked: true,
+            };
+            let passed_win = passed_app.clone();
+            let master_pw = master.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| PasswordsView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                // Unlock
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.master_input = master_pw;
+                    view.unlock_vault(cx);
+                });
+                draw(cx);
+
+                // 1. Open New Item via Alt+N -> verify "New Item" title & empty title validation toast
+                dispatch(cx, key_cmd("n"));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert_eq!(view.modal, ActiveModal::EditItem { editing_id: None });
+                    assert_eq!(view.edit_modal_title(None), "New Item");
+                    view.commit_edit_draft(cx);
+                    assert_eq!(view.modal, ActiveModal::EditItem { editing_id: None });
+                    assert_eq!(
+                        view.toast_msg.as_ref().map(|(m, _)| m.as_str()),
+                        Some("Title is required.")
+                    );
+                });
+                draw(cx); // renders toast above pw-modal-backdrop
+
+                // Type title, click Note kind chip & Work group chip, then click Generate SSH Key -> auto-classifies to SshKey!
+                for ch in "Build Box".chars() {
+                    dispatch(cx, key_char(&ch.to_string()));
+                }
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.draft.username = "deploy@renku".to_string();
+                    cx.notify();
+                });
+                draw(cx);
+                // Click ed-kind-note chip (top chip row inside Edit modal)
+                for y in [105.0, 113.0, 121.0] {
+                    dispatch(cx, mouse_down(MouseButton::Left, 585.0, y));
+                    let k = handle.update(cx, |v, _, _| v.draft.kind).unwrap();
+                    if k == EntryKind::Note {
+                        break;
+                    }
+                }
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.draft.kind, EntryKind::Note, "clicking Note kind chip must set EntryKind::Note");
+                });
+                // Click ed-group-1 ("Work") chip (second chip row inside Edit modal)
+                for y in [135.0, 143.0, 151.0] {
+                    dispatch(cx, mouse_down(MouseButton::Left, 445.0, y));
+                    let g = handle.update(cx, |v, _, _| v.draft.vault_group.clone()).unwrap();
+                    if g == "Work" {
+                        break;
+                    }
+                }
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.draft.vault_group, "Work", "clicking Work group chip must set vault_group");
+                });
+                draw(cx);
+
+                // Click ed-gen-ssh button at bottom-left of Edit modal
+                for y in [540.0, 548.0, 556.0, 564.0, 572.0, 532.0, 524.0] {
+                    dispatch(cx, mouse_down(MouseButton::Left, 360.0, y));
+                    let has_key = handle
+                        .update(cx, |view, _, _| !view.draft.ssh_public_key.is_empty())
+                        .unwrap();
+                    if has_key {
+                        break;
+                    }
+                }
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        !view.draft.ssh_public_key.is_empty(),
+                        "clicking ed-gen-ssh must generate Ed25519 keypair"
+                    );
+                    assert_eq!(
+                        view.draft.kind,
+                        EntryKind::SshKey,
+                        "Generate SSH Key must auto-reclassify Login/Note draft to EntryKind::SshKey"
+                    );
+                });
+
+                // Save New Item via Enter
+                dispatch(cx, key_down("enter"));
+                draw(cx);
+                let created_id = handle
+                    .update(cx, |view, _, _| {
+                        assert_eq!(view.modal, ActiveModal::None);
+                        let e = view.current_entry().expect("new item selected");
+                        assert_eq!(e.title, "Build Box");
+                        assert_eq!(e.kind, EntryKind::SshKey);
+                        assert_eq!(e.vault_group, "Work");
+                        e.id_hex()
+                    })
+                    .unwrap();
+
+                // Verify KDBX 4 disk persistence for new SSH entry
+                let disk_after_new = load_vault_file(&vault_path_verify, &master_verify).unwrap();
+                let disk_entry = disk_after_new.find_by_id(&created_id).unwrap();
+                assert_eq!(disk_entry.title, "Build Box");
+                assert_eq!(disk_entry.kind, EntryKind::SshKey);
+                assert_eq!(disk_entry.vault_group, "Work");
+                assert!(!disk_entry.ssh_public_key.is_empty());
+
+                // 2. Edit Item via pw-btn-edit click -> verify "Edit Item" title & Note kind persistence
+                dispatch(cx, mouse_down(MouseButton::Left, 995.0, 108.0));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(
+                        view.modal,
+                        ActiveModal::EditItem {
+                            editing_id: Some(created_id.clone())
+                        }
+                    );
+                    assert_eq!(view.edit_modal_title(Some(&created_id)), "Edit Item");
+                    view.draft.title = "Build Box Renamed".to_string();
+                });
+                dispatch(cx, key_down("enter"));
+                draw(cx);
+
+                // Also verify Alt+E opens Edit Item modal
+                dispatch(cx, key_cmd("e"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(
+                        view.modal,
+                        ActiveModal::EditItem {
+                            editing_id: Some(created_id.clone())
+                        }
+                    );
+                });
+                dispatch(cx, key_down("escape"));
+                draw(cx);
+
+                // 3. Soft Delete -> Recently Deleted (cat-deleted) -> Restore -> Delete -> ConfirmPurge
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.dispatch_cmd(PwCmd::DeleteOrRestore, cx);
+                    assert_eq!(view.vault.as_ref().unwrap().deleted_count(), 1);
+                });
+                draw(cx);
+
+                // Click cat-deleted in bottom of sidebar
+                dispatch(cx, mouse_down(MouseButton::Left, 100.0, 588.0));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.category, CategoryFilter::RecentlyDeleted);
+                    assert_eq!(view.selected_entry_id.as_deref(), Some(created_id.as_str()));
+                });
+
+                // Click Restore Item (pw-btn-restore)
+                dispatch(cx, mouse_down(MouseButton::Left, 825.0, 108.0));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert_eq!(view.vault.as_ref().unwrap().deleted_count(), 0);
+                    view.set_category(CategoryFilter::All, cx);
+                    view.selected_entry_id = Some(created_id.clone());
+                    view.dispatch_cmd(PwCmd::DeleteOrRestore, cx);
+                    assert_eq!(view.vault.as_ref().unwrap().deleted_count(), 1);
+                });
+                draw(cx);
+
+                // Switch back to Recently Deleted and click Purge Permanently (pw-btn-purge)
+                dispatch(cx, mouse_down(MouseButton::Left, 100.0, 588.0));
+                draw(cx);
+                dispatch(cx, mouse_down(MouseButton::Left, 955.0, 108.0));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(
+                        view.modal,
+                        ActiveModal::ConfirmPurge {
+                            entry_id: created_id.clone(),
+                            title: "Build Box Renamed".to_string(),
+                        }
+                    );
+                    assert_eq!(view.vault.as_ref().unwrap().deleted_count(), 1);
+                });
+
+                // Escape cancels ConfirmPurge -> entry stays in Recently Deleted
+                dispatch(cx, key_down("escape"));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.modal, ActiveModal::None);
+                    assert_eq!(view.vault.as_ref().unwrap().deleted_count(), 1);
+                });
+
+                // Open ConfirmPurge again and press Enter -> permanently removes & persists!
+                dispatch(cx, mouse_down(MouseButton::Left, 955.0, 108.0));
+                draw(cx);
+                dispatch(cx, key_down("enter"));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.modal, ActiveModal::None);
+                    assert_eq!(view.vault.as_ref().unwrap().deleted_count(), 0);
+                    assert!(view.vault.as_ref().unwrap().find_by_id(&created_id).is_none());
+                });
+
+                let disk_after_purge = load_vault_file(&vault_path_verify, &master_verify).unwrap();
+                assert!(disk_after_purge.find_by_id(&created_id).is_none());
+                assert_eq!(disk_after_purge.active_count(), 4);
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn filters_category_tiles_vault_groups_search_paste_and_shortcut_guards() {
+        let (tmp, vault_path, master) = create_test_kdbx_vault("filters_search");
+        let state_dir = tmp.join("state");
+        let platform = RenkuPlatform::new_headless_software(2);
+        let passed = Rc::new(Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1040.0), px(640.0)), cx);
+            let cfg = PasswordsLaunchConfig {
+                vault_path: Some(vault_path),
+                settings_dir: Some(state_dir),
+                e2e_actions_path: None,
+                demo_mode: false,
+                start_locked: true,
+            };
+            let passed_win = passed_app.clone();
+            let master_pw = master.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| PasswordsView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                // Unlock
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.master_input = master_pw;
+                    view.unlock_vault(cx);
+                });
+                draw(cx);
+
+                // Category tiles via mouse clicks: 2FA, SSH, API, All
+                dispatch(cx, mouse_down(MouseButton::Left, 164.0, 115.0));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.category, CategoryFilter::Totp);
+                    assert_eq!(view.filtered_entries().len(), 1);
+                });
+                dispatch(cx, mouse_down(MouseButton::Left, 60.0, 200.0));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.category, CategoryFilter::SshKeys);
+                    assert_eq!(view.filtered_entries().len(), 1);
+                });
+                dispatch(cx, mouse_down(MouseButton::Left, 164.0, 200.0));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.category, CategoryFilter::ApiTokens);
+                    assert_eq!(view.filtered_entries().len(), 1);
+                    assert_eq!(view.current_entry().map(|e| e.title.as_str()), Some("Cloudflare"));
+                });
+                dispatch(cx, mouse_down(MouseButton::Left, 60.0, 115.0));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.category, CategoryFilter::All);
+                    assert_eq!(view.filtered_entries().len(), 4);
+                });
+
+                // Vault group filter click ("Work" = vault-grp-1)
+                dispatch(cx, mouse_down(MouseButton::Left, 100.0, 356.0));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.selected_group.as_deref(), Some("Work"));
+                    assert_eq!(view.filtered_entries().len(), 2);
+                });
+                dispatch(cx, mouse_down(MouseButton::Left, 60.0, 115.0));
+                draw(cx);
+
+                // Focus Search & Alt+V paste "Cloudflare" -> selection must sync to Cloudflare
+                dispatch(cx, key_cmd("f"));
+                cx.update(|cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string("Cloudflare".to_string()));
+                });
+                dispatch(cx, key_cmd("v"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.active_field, ActiveField::Search);
+                    assert_eq!(view.search_query, "Cloudflare");
+                    assert_eq!(
+                        view.current_entry().map(|e| e.title.as_str()),
+                        Some("Cloudflare"),
+                        "Alt+V paste into Search must sync selected_entry_id"
+                    );
+                });
+
+                // Shortcut guards while Search is focused
+                for k in ["n", "g", "s", "e", "t", "1", "2", "3", "4"] {
+                    dispatch(cx, key_cmd(k));
+                }
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.modal, ActiveModal::None);
+                    assert_eq!(view.category, CategoryFilter::All);
+                });
+
+                // Escape clears search AND blurs Search field
+                dispatch(cx, key_down("escape"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(view.search_query.is_empty());
+                    assert_eq!(view.active_field, ActiveField::None);
+                });
+
+                // Focus Search, type "Staging", use Down/Up arrow navigation
+                dispatch(cx, key_cmd("f"));
+                for ch in "Staging".chars() {
+                    dispatch(cx, key_char(&ch.to_string()));
+                }
+                let first_staging = handle
+                    .update(cx, |view, _, _| view.selected_entry_id.clone())
+                    .unwrap();
+                dispatch(cx, key_down("down"));
+                let second_staging = handle
+                    .update(cx, |view, _, _| view.selected_entry_id.clone())
+                    .unwrap();
+                assert_ne!(
+                    first_staging, second_staging,
+                    "Down arrow must navigate filtered list while Search is focused"
+                );
+                dispatch(cx, key_down("up"));
+                let back_first = handle
+                    .update(cx, |view, _, _| view.selected_entry_id.clone())
+                    .unwrap();
+                assert_eq!(first_staging, back_first);
+                dispatch(cx, key_down("escape"));
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspector_copy_eye_toggles_generator_audit_jump_and_context_menu() {
+        let (tmp, vault_path, master) = create_test_kdbx_vault("inspector_modals");
+        let state_dir = tmp.join("state");
+        let platform = RenkuPlatform::new_headless_software(2);
+        let passed = Rc::new(Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1040.0), px(640.0)), cx);
+            let cfg = PasswordsLaunchConfig {
+                vault_path: Some(vault_path),
+                settings_dir: Some(state_dir),
+                e2e_actions_path: None,
+                demo_mode: false,
+                start_locked: true,
+            };
+            let passed_win = passed_app.clone();
+            let master_pw = master.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| PasswordsView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+                let read_clip = |cx: &mut gpui::AsyncApp| {
+                    cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text()))
+                        .unwrap_or_default()
+                };
+
+                // Unlock (GitHub selected by default: has user, pass, totp, url, ssh)
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.master_input = master_pw;
+                    view.unlock_vault(cx);
+                });
+                draw(cx);
+
+                // 1. Inspector Copy buttons & Eye toggle on GitHub
+                dispatch(cx, mouse_down(MouseButton::Left, 980.0, 172.0)); // pw-copy-user
+                assert_eq!(read_clip(cx), "alexdev");
+
+                dispatch(cx, mouse_down(MouseButton::Left, 980.0, 223.0)); // pw-copy-pass
+                assert_eq!(read_clip(cx), "Strong#Pass-94!Harbor");
+
+                dispatch(cx, mouse_down(MouseButton::Left, 935.0, 223.0)); // pw-eye-toggle
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(view.reveal_password, "clicking pw-eye-toggle must reveal password");
+                });
+                dispatch(cx, mouse_down(MouseButton::Left, 935.0, 223.0)); // toggle back
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(!view.reveal_password);
+                });
+
+                dispatch(cx, mouse_down(MouseButton::Left, 980.0, 275.0)); // pw-copy-totp
+                let totp_clip = read_clip(cx);
+                assert_eq!(totp_clip.len(), 6);
+                assert!(totp_clip.chars().all(|c| c.is_ascii_digit()));
+
+                dispatch(cx, mouse_down(MouseButton::Left, 980.0, 327.0)); // pw-copy-url
+                assert_eq!(read_clip(cx), "https://github.com");
+
+                // Copy SSH public key from Card 2 (pw-copy-ssh)
+                for y in [420.0, 430.0, 440.0, 450.0, 460.0] {
+                    dispatch(cx, mouse_down(MouseButton::Left, 980.0, y));
+                    if read_clip(cx).starts_with("ssh-ed25519 ") {
+                        break;
+                    }
+                }
+                assert!(
+                    read_clip(cx).starts_with("ssh-ed25519 "),
+                    "clicking pw-copy-ssh must copy OpenSSH public key"
+                );
+
+                // Select Cloudflare (entry 3 in KDBX group order: Personal -> Work -> RenkuOS Infra)
+                dispatch(cx, mouse_down(MouseButton::Left, 340.0, 256.0));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.current_entry().map(|e| e.title.as_str()), Some("Cloudflare"));
+                });
+                dispatch(cx, mouse_down(MouseButton::Left, 935.0, 325.0)); // pw-token-eye-toggle
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        view.reveal_api_token,
+                        "clicking pw-token-eye-toggle must reveal API token"
+                    );
+                });
+                dispatch(cx, mouse_down(MouseButton::Left, 980.0, 325.0)); // pw-copy-token
+                assert_eq!(read_clip(cx), "cf_live_test_token_123456");
+
+                // 2. Generator modal: length -/+, Symbols toggle, Passphrase toggle, words -/+, Copy
+                dispatch(cx, key_cmd("g"));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.modal, ActiveModal::Generator);
+                    assert_eq!(view.gen_pw_opts.length, 20);
+                });
+                // Click '+' (gen-len-inc) and '-' (gen-len-dec)
+                for y in [345.0, 355.0, 365.0] {
+                    dispatch(cx, mouse_down(MouseButton::Left, 707.0, y));
+                    let len = handle.update(cx, |v, _, _| v.gen_pw_opts.length).unwrap();
+                    if len == 21 {
+                        dispatch(cx, mouse_down(MouseButton::Left, 633.0, y));
+                        break;
+                    }
+                }
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.gen_pw_opts.length, 20);
+                    assert_eq!(view.gen_preview.len(), 20);
+                });
+                // Click Symbols toggle (gen-opt-symbols)
+                for y in [380.0, 390.0, 400.0] {
+                    dispatch(cx, mouse_down(MouseButton::Left, 350.0, y));
+                    let sym = handle.update(cx, |v, _, _| v.gen_pw_opts.symbols).unwrap();
+                    if !sym {
+                        break;
+                    }
+                }
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(!view.gen_pw_opts.symbols, "clicking Symbols chip must toggle symbols off");
+                });
+                // Switch to Passphrase mode (gen-mode-phrase)
+                for y in [225.0, 235.0, 245.0] {
+                    dispatch(cx, mouse_down(MouseButton::Left, 620.0, y));
+                    let pm = handle.update(cx, |v, _, _| v.gen_passphrase_mode).unwrap();
+                    if pm {
+                        break;
+                    }
+                }
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(view.gen_passphrase_mode);
+                    assert_eq!(view.gen_phrase_opts.words, 5);
+                });
+                // Increment passphrase words (gen-words-inc)
+                for y in [345.0, 355.0, 365.0] {
+                    dispatch(cx, mouse_down(MouseButton::Left, 707.0, y));
+                    let w = handle.update(cx, |v, _, _| v.gen_phrase_opts.words).unwrap();
+                    if w == 6 {
+                        break;
+                    }
+                }
+                let expected_phrase = handle
+                    .update(cx, |view, _, _| {
+                        assert_eq!(view.gen_phrase_opts.words, 6);
+                        assert_eq!(view.gen_preview.expose().split('-').count(), 6);
+                        view.gen_preview.expose().to_string()
+                    })
+                    .unwrap();
+                // Click Copy (gen-copy)
+                for y in [420.0, 430.0, 440.0] {
+                    dispatch(cx, mouse_down(MouseButton::Left, 620.0, y));
+                    if read_clip(cx) == expected_phrase {
+                        break;
+                    }
+                }
+                assert_eq!(read_clip(cx), expected_phrase);
+                dispatch(cx, key_down("escape"));
+                draw(cx);
+
+                // 3. Audit modal clickable filter jumps (Weak, Reused, Missing 2FA)
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.dispatch_cmd(PwCmd::OpenAudit, cx);
+                });
+                draw(cx);
+                dispatch(cx, mouse_down(MouseButton::Left, 520.0, 269.0)); // audit-jump-weak
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.modal, ActiveModal::None);
+                    assert_eq!(view.audit_filter, Some(AuditFilter::Weak));
+                    assert_eq!(view.filtered_entries().len(), 1);
+                    assert_eq!(view.current_entry().map(|e| e.title.as_str()), Some("Cloudflare"));
+                });
+
+                // Clear audit filter via banner click (pw-audit-filter-clear)
+                dispatch(cx, mouse_down(MouseButton::Left, 340.0, 86.0));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert_eq!(view.audit_filter, None);
+                    assert_eq!(view.filtered_entries().len(), 4);
+                    view.dispatch_cmd(PwCmd::OpenAudit, cx);
+                });
+                draw(cx);
+                dispatch(cx, mouse_down(MouseButton::Left, 520.0, 311.0)); // audit-jump-reused
+                draw(cx);
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert_eq!(view.audit_filter, Some(AuditFilter::Reused));
+                    assert_eq!(view.filtered_entries().len(), 2);
+                    view.dispatch_cmd(PwCmd::OpenAudit, cx);
+                });
+                draw(cx);
+                dispatch(cx, mouse_down(MouseButton::Left, 520.0, 353.0)); // audit-jump-missing-2fa
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.audit_filter, Some(AuditFilter::MissingTotp));
+                    assert_eq!(view.filtered_entries().len(), 3);
+                });
+                dispatch(cx, key_down("escape"));
+                draw(cx);
+
+                // 4. Right-click context menu & Left/Right/Middle backdrop dismiss
+                for btn in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+                    dispatch(cx, mouse_down(MouseButton::Right, 340.0, 100.0));
+                    draw(cx);
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(view.context_menu.is_some());
+                    });
+                    dispatch(cx, mouse_down(btn, 900.0, 500.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(
+                            view.context_menu.is_none(),
+                            "context menu backdrop must dismiss on {btn:?}"
+                        );
+                    });
+                    draw(cx);
+                }
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

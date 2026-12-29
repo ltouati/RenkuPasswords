@@ -2,7 +2,7 @@
 # Copyright 2026, RenkuOS Contributors.
 # SPDX-License-Identifier: MIT
 #
-# Deep QEMU E2E test suite for RenkuPasswords (9 cases) with per-case ✓/✗ reporting:
+# Deep QEMU E2E test suite for RenkuPasswords (10 cases) with per-case ✓/✗ reporting:
 #   1. Binaries, CLI --help, CSPRNG password/passphrase & TOTP (+ raw-arg rejection)
 #   2. KDBX 4 vault init, CRUD, TOTP, audit & wrong-password rejection
 #   3. KeePassXC 2.7 KDBX 4 interop fixture (<History>, AES-256-CBC, CDATA, Recycle Bin)
@@ -12,6 +12,7 @@
 #   7. GUI 3-pane Light EN, Dark FR & Locked unlock screen screenshots
 #   8. Interactive GUI unlock (wrong-password error -> unlock), Generator/Audit modals & New Item CRUD
 #   9. Live GUI hey COPY -> clipboard -> Control Center quick-lock -> GUI lock & clipboard wipe
+#  10. Interactive GUI filters (2FA/SSH/API), Edit, Soft Delete -> Restore & ConfirmPurge KDBX persistence
 
 set -euo pipefail
 
@@ -413,6 +414,125 @@ EOF
   wait "$PID" 2>/dev/null || true
 }
 
+case_interactive_gui_edit_filters_restore_and_confirm_purge() {
+  local ACTIONS="$WORK/markers/gui_lifecycle.actions"
+  rm -f "$WORK/markers"/m10_*.txt
+  cat > "$ACTIONS" <<EOF
+sleep 1200
+type_env PW_MASTER
+key enter
+sleep 400
+marker $WORK/markers/m10_unlocked.txt
+cmd filter-totp
+sleep 200
+marker $WORK/markers/m10_totp.txt
+cmd filter-ssh
+sleep 200
+marker $WORK/markers/m10_ssh.txt
+cmd filter-api
+sleep 200
+marker $WORK/markers/m10_api.txt
+cmd filter-all
+sleep 200
+cmd new
+type E2E Lifecycle Item
+key enter
+sleep 400
+cmd edit
+clear
+type E2E Edited Item
+key enter
+sleep 400
+marker $WORK/markers/m10_edited.txt
+cmd delete
+sleep 300
+cmd filter-deleted
+sleep 300
+marker $WORK/markers/m10_in_trash.txt
+cmd restore
+sleep 400
+marker $WORK/markers/m10_restored.txt
+cmd filter-all
+sleep 200
+cmd new
+type E2E Purge Target
+key enter
+sleep 400
+cmd delete
+sleep 300
+cmd filter-deleted
+sleep 300
+cmd purge
+sleep 300
+marker $WORK/markers/m10_purge_modal.txt
+sleep 1200
+key escape
+sleep 300
+marker $WORK/markers/m10_purge_cancelled.txt
+cmd purge
+sleep 300
+key enter
+sleep 400
+marker $WORK/markers/m10_purged.txt
+cmd quit
+EOF
+
+  /boot/system/apps/Passwords --locked --vault "$VAULT" --light --locale en \
+    --settings-dir "$WORK/state" --e2e-actions "$ACTIONS" \
+    < /dev/null > /tmp/pw_gui_lifecycle.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Passwords" 15
+
+  wait_marker "$WORK/markers/m10_unlocked.txt" 20
+  grep -q "unlocked=true" "$WORK/markers/m10_unlocked.txt"
+  grep -q "entries=4" "$WORK/markers/m10_unlocked.txt"
+
+  wait_marker "$WORK/markers/m10_totp.txt" 20
+  grep -q "visible=1" "$WORK/markers/m10_totp.txt"
+
+  wait_marker "$WORK/markers/m10_ssh.txt" 20
+  grep -q "visible=1" "$WORK/markers/m10_ssh.txt"
+
+  wait_marker "$WORK/markers/m10_api.txt" 20
+  grep -q "visible=1" "$WORK/markers/m10_api.txt"
+
+  wait_marker "$WORK/markers/m10_edited.txt" 20
+  grep -q "entries=5" "$WORK/markers/m10_edited.txt"
+  grep -q "modal=none" "$WORK/markers/m10_edited.txt"
+
+  wait_marker "$WORK/markers/m10_in_trash.txt" 20
+  grep -q "entries=4" "$WORK/markers/m10_in_trash.txt"
+  grep -q "deleted=1" "$WORK/markers/m10_in_trash.txt"
+  grep -q "visible=1" "$WORK/markers/m10_in_trash.txt"
+
+  wait_marker "$WORK/markers/m10_restored.txt" 20
+  grep -q "entries=5" "$WORK/markers/m10_restored.txt"
+  grep -q "deleted=0" "$WORK/markers/m10_restored.txt"
+
+  wait_marker "$WORK/markers/m10_purge_modal.txt" 20
+  grep -q "modal=confirm_purge" "$WORK/markers/m10_purge_modal.txt"
+  grep -q "deleted=1" "$WORK/markers/m10_purge_modal.txt"
+  e2e_screenshot passwords_modal_confirm_purge
+
+  wait_marker "$WORK/markers/m10_purge_cancelled.txt" 20
+  grep -q "modal=none" "$WORK/markers/m10_purge_cancelled.txt"
+  grep -q "deleted=1" "$WORK/markers/m10_purge_cancelled.txt"
+
+  wait_marker "$WORK/markers/m10_purged.txt" 20
+  grep -q "modal=none" "$WORK/markers/m10_purged.txt"
+  grep -q "deleted=0" "$WORK/markers/m10_purged.txt"
+  grep -q "entries=5" "$WORK/markers/m10_purged.txt"
+
+  wait "$PID" 2>/dev/null || true
+
+  # Verify KDBX 4 disk persistence via renku-passwords list:
+  # Edited & restored entry exists; old pre-edit title & purged target do not!
+  FINAL_JSON="$(/boot/system/bin/renku-passwords list --vault "$VAULT" --password-env PW_MASTER --json)"
+  echo "$FINAL_JSON" | grep -q '"E2E Edited Item"'
+  ! echo "$FINAL_JSON" | grep -q '"E2E Lifecycle Item"'
+  ! echo "$FINAL_JSON" | grep -q '"E2E Purge Target"'
+}
+
 e2e_run "Binaries, CLI --help, CSPRNG password/passphrase & TOTP" case_cli_generate_and_totp
 e2e_run "KDBX 4 vault init, CRUD, TOTP, audit & wrong-password rejection" case_kdbx4_vault_lifecycle_and_audit
 e2e_run "KeePassXC 2.7 KDBX 4 interop fixture (<History>, AES-256-CBC, CDATA, Recycle Bin)" case_keepassxc_kdbx4_interop_fixture
@@ -422,3 +542,4 @@ e2e_run "Headless GPUI software render (--headless-frames 5)" case_headless_gpui
 e2e_run "GUI 3-pane Light EN, Dark FR & Locked unlock screen" case_gui_light_dark_and_locked_screenshots
 e2e_run "Interactive GUI unlock (wrong pass -> unlock), Generator/Audit modals & New Item KDBX persistence" case_interactive_gui_unlock_modals_and_crud
 e2e_run "Live GUI hey COPY -> clipboard -> Control Center quick-lock -> GUI lock & clipboard wipe" case_live_gui_hey_copy_and_control_center_quick_lock_wipe
+e2e_run "Interactive GUI filters, Edit, Soft Delete -> Restore & ConfirmPurge KDBX persistence" case_interactive_gui_edit_filters_restore_and_confirm_purge

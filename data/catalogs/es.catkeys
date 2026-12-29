@@ -103,3 +103,14 @@ Unlocked · {vault} ({n} items)	Passwords		Desbloqueado · {vault} ({n} elemento
 Locked · Open Passwords to unlock your vault	Passwords		Bloqueado · Abra Contraseñas para desbloquear su bóveda
 KeePass KDBX 4 vault, 2FA verification codes, SSH keys & audit	Passwords		Bóveda KeePass KDBX 4, códigos 2FA, claves SSH y auditoría
 Passwords vault locked.	Passwords		Bóveda de Contraseñas bloqueada.
+Permanently delete '{title}'? This cannot be undone.	Passwords		¿Eliminar permanentemente «{title}»? Esta acción no se puede deshacer.
+Type	Passwords		Tipo
+Login	Passwords		Inicio de sesión
+Note	Passwords		Nota
+Length	Passwords		Longitud
+Words	Passwords		Palabras
+Symbols	Passwords		Símbolos
+Digits	Passwords		Dígitos
+No Ambiguous	Passwords		Sin ambiguos
+Capitalize	Passwords		Mayúsculas
+Include Number	Passwords		Incluir número
