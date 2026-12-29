@@ -4,4 +4,5 @@
 *.hpkg.sha256
 *.rsrc
 *.kdbx
+!tests/fixtures/*.kdbx
 __pycache__/
