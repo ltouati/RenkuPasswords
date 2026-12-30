@@ -39,6 +39,9 @@ use renku_passwords_core::model::{
     format_relative_age, now_unix_secs,
 };
 use renku_passwords_core::secret::{SecretString, constant_time_eq_bytes, secret_sha256};
+use renku_passwords_core::secret_store::{
+    SecretStoreBridge, default_secret_socket_path, handle_vault_secret_request,
+};
 use renku_passwords_core::ssh::{SshKeyPair, export_keypair_to_ssh_dir, generate_ed25519_keypair};
 use renku_passwords_core::state::{LockState, PasswordSettings, default_state_dir};
 use renku_passwords_core::totp::TotpConfig;
@@ -186,6 +189,7 @@ pub struct PasswordsView {
     clipboard_timer: Option<ClipboardTimer>,
     toast_msg: Option<(String, Instant)>,
     now_unix: u64,
+    secret_bridge: Option<SecretStoreBridge>,
 }
 
 impl Drop for PasswordsView {
@@ -263,6 +267,13 @@ impl PasswordsView {
             LockState::load_from_dir(&state_dir).lock_seq
         };
 
+        let secret_bridge = if demo_mode {
+            None
+        } else {
+            SecretStoreBridge::start(default_secret_socket_path()).ok()
+        };
+        let has_secret_bridge = secret_bridge.is_some();
+
         let mut view = Self {
             theme,
             catalog,
@@ -301,8 +312,25 @@ impl PasswordsView {
             clipboard_timer: None,
             toast_msg: None,
             now_unix: now_unix_secs(),
+            secret_bridge,
         };
         view.rebuild_menus();
+
+        // Fast 50ms poll for incoming System Secret Store IPC requests (zero Arc<Mutex>).
+        if has_secret_bridge {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    let keep = this.update(cx, |v, cx| v.poll_secret_store(cx)).is_ok();
+                    if !keep {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
 
         // 1-second background ticker for TOTP countdown ring, clipboard auto-clear,
         // auto-lock idle timeout, and Control Center / SpotLight lock requests.
@@ -932,6 +960,33 @@ impl PasswordsView {
         self.refresh_vault_discovery_cache();
         self.rebuild_menus();
         cx.notify();
+    }
+
+    fn poll_secret_store(&mut self, cx: &mut Context<Self>) {
+        let mut drained = Vec::new();
+        if let Some(ref bridge) = self.secret_bridge {
+            while let Some(item) = bridge.try_recv() {
+                drained.push(item);
+            }
+        }
+        if drained.is_empty() {
+            return;
+        }
+        let mut any_mutated = false;
+        for (req, reply_tx) in drained {
+            let vname = self.settings.active_vault_name.clone();
+            let (resp, mutated) =
+                handle_vault_secret_request(self.vault.as_mut(), &vname, req);
+            if mutated {
+                any_mutated = true;
+                self.persist_vault_if_writable();
+            }
+            let _ = reply_tx.send(resp);
+        }
+        if any_mutated {
+            self.rebuild_menus();
+            cx.notify();
+        }
     }
 
     fn persist_vault_if_writable(&mut self) {

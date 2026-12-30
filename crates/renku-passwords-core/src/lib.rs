@@ -16,6 +16,7 @@ pub mod i18n;
 pub mod kdbx4;
 pub mod model;
 pub mod secret;
+pub mod secret_store;
 pub mod ssh;
 pub mod state;
 pub mod totp;

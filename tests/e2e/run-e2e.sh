@@ -196,6 +196,33 @@ case_ed25519_ssh_keygen_export_and_agent() {
   wait "$AGENT_PID" 2>/dev/null || true
 }
 
+case_secret_store_daemon_and_lock() {
+  local SEC_SOCK="$WORK/secrets.sock"
+  rm -f "$SEC_SOCK"
+  /boot/system/bin/renku-passwords secret-daemon \
+    --vault "$VAULT" --socket "$SEC_SOCK" --settings-dir "$WORK/state" \
+    --password-env PW_MASTER > /tmp/pw_secret_daemon.log 2>&1 &
+  local DAEMON_PID=$!
+  for _ in $(seq 1 30); do
+    test -S "$SEC_SOCK" && break
+    sleep 0.2
+  done
+  test -S "$SEC_SOCK"
+
+  ST_OUT="$(/boot/system/bin/renku-passwords secret-status --socket "$SEC_SOCK" --json)"
+  echo "$ST_OUT" | grep -q '"unlocked": true'
+
+  # Quick-lock via CLI must stop the secret daemon cleanly and remove its socket
+  /boot/system/bin/renku-passwords lock --settings-dir "$WORK/state"
+  for _ in $(seq 1 25); do
+    kill -0 "$DAEMON_PID" 2>/dev/null || break
+    sleep 0.2
+  done
+  ! kill -0 "$DAEMON_PID" 2>/dev/null
+  wait "$DAEMON_PID" 2>/dev/null || true
+  test ! -e "$SEC_SOCK"
+}
+
 case_control_center_widget_and_spotlight_plugin() {
   export RENKU_PASSWORDS_NO_LAUNCH=1
   W_LOCKED="$(/boot/system/add-ons/RenkuShell/ControlCenter/renku-passwords-widget --settings-dir "$WORK/state" --render)"
@@ -537,6 +564,7 @@ e2e_run "Binaries, CLI --help, CSPRNG password/passphrase & TOTP" case_cli_gener
 e2e_run "KDBX 4 vault init, CRUD, TOTP, audit & wrong-password rejection" case_kdbx4_vault_lifecycle_and_audit
 e2e_run "KeePassXC 2.7 KDBX 4 interop fixture (<History>, AES-256-CBC, CDATA, Recycle Bin)" case_keepassxc_kdbx4_interop_fixture
 e2e_run "Ed25519 SSH keygen, 0600 export, live ssh-agent SIGN_REQUEST (RFC 8032) & quick-lock" case_ed25519_ssh_keygen_export_and_agent
+e2e_run "System Secret Store KDBX 4 daemon (passwords-secrets.sock) & quick-lock" case_secret_store_daemon_and_lock
 e2e_run "Control Center quick-lock toggle & SpotLight capability plugin" case_control_center_widget_and_spotlight_plugin
 e2e_run "Headless GPUI software render (--headless-frames 5)" case_headless_gpui_render
 e2e_run "GUI 3-pane Light EN, Dark FR & Locked unlock screen" case_gui_light_dark_and_locked_screenshots

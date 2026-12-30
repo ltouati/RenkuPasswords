@@ -18,6 +18,9 @@ use renku_passwords_core::model::{
     EntryKind, Vault, VaultEntry, default_vault_path, now_unix_secs,
 };
 use renku_passwords_core::secret::SecretString;
+use renku_passwords_core::secret_store::{
+    SecretRequest, default_secret_socket_path, run_secret_daemon, send_secret_request,
+};
 use renku_passwords_core::ssh::{
     AgentIdentity, SshKeyPair, export_keypair_to_ssh_dir_with_opts, generate_ed25519_keypair,
     run_ssh_agent_with_lock, verify_ssh_agent_socket,
@@ -61,6 +64,8 @@ pub fn print_help() {
     println!("  ssh-export --vault <file> --title <T> --ssh-dir <DIR> [--name <N>] [--overwrite] [--password-env <VAR>]");
     println!("  ssh-agent  --vault <file> --socket <PATH> [--settings-dir <DIR>] [--password-env <VAR>]");
     println!("  ssh-agent-verify --socket <PATH>");
+    println!("  secret-daemon --vault <file> [--socket <PATH>] [--settings-dir <DIR>] [--password-env <VAR>]");
+    println!("  secret-status [--socket <PATH>] [--json]");
     println!("  lock   [--settings-dir <DIR>]");
     println!("  status [--settings-dir <DIR>] [--json]");
     println!("  -h, --help                Show this help message");
@@ -80,6 +85,8 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "ssh-export"
             | "ssh-agent"
             | "ssh-agent-verify"
+            | "secret-daemon"
+            | "secret-status"
             | "lock"
             | "status"
     )
@@ -98,6 +105,8 @@ pub fn run_cli(cmd: &str, args: &[String]) -> Result<(), String> {
         "ssh-export" => cmd_ssh_export(args),
         "ssh-agent" => cmd_ssh_agent(args),
         "ssh-agent-verify" => cmd_ssh_agent_verify(args),
+        "secret-daemon" => cmd_secret_daemon(args),
+        "secret-status" => cmd_secret_status(args),
         "lock" => cmd_lock(args),
         "status" => cmd_status(args),
         other => Err(format!("unknown subcommand '{other}'")),
@@ -605,6 +614,52 @@ fn cmd_ssh_agent_verify(args: &[String]) -> Result<(), String> {
     let socket = parsed.val("--socket").ok_or("--socket is required")?;
     let count = verify_ssh_agent_socket(Path::new(socket))?;
     println!("[OK] Verified {count} Ed25519 identity & live SIGN_REQUEST on {socket}");
+    Ok(())
+}
+
+fn cmd_secret_daemon(args: &[String]) -> Result<(), String> {
+    let parsed = ParsedArgs::parse(
+        args,
+        &["--vault", "--socket", "--settings-dir", "--password-env"],
+        &[],
+    )?;
+    let path = parsed.vault_path();
+    let socket = parsed
+        .val("--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_secret_socket_path);
+    let state_dir = parsed
+        .val("--settings-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_state_dir);
+    let master = read_secret_from_env_or_stdin(&parsed, "--password-env")?;
+    println!(
+        "[OK] Serving KDBX 4 Secret Store on {}",
+        socket.display()
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    run_secret_daemon(&socket, &path, master, Some(&state_dir), stop)
+}
+
+fn cmd_secret_status(args: &[String]) -> Result<(), String> {
+    let parsed = ParsedArgs::parse(args, &["--socket"], &["--json"])?;
+    let socket = parsed
+        .val("--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_secret_socket_path);
+    let resp = send_secret_request(&socket, &SecretRequest::Status)?;
+    if parsed.has("--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).unwrap_or_default()
+        );
+    } else {
+        println!(
+            "Secret Store: {} (vault: {})",
+            if resp.unlocked { "Unlocked" } else { "Locked" },
+            resp.vault
+        );
+    }
     Ok(())
 }
 
