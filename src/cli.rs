@@ -17,9 +17,11 @@ use renku_passwords_core::kdbx4::{KdbxSaveOptions, load_vault_file, save_vault_f
 use renku_passwords_core::model::{
     EntryKind, Vault, VaultEntry, default_vault_path, now_unix_secs,
 };
+use renku_passwords_core::pin::{PinWrapParams, remove_quick_pin, save_quick_pin};
 use renku_passwords_core::secret::SecretString;
 use renku_passwords_core::secret_store::{
-    SecretRequest, default_secret_socket_path, run_secret_daemon, send_secret_request,
+    AppPermissions, SecretRequest, default_secret_socket_path, run_persistent_secret_daemon,
+    run_secret_daemon, send_secret_request,
 };
 use renku_passwords_core::ssh::{
     AgentIdentity, SshKeyPair, export_keypair_to_ssh_dir_with_opts, generate_ed25519_keypair,
@@ -46,6 +48,8 @@ pub fn print_help() {
     println!("  --settings-dir <DIR>      Use an isolated settings/lock-state directory");
     println!("  --demo                    Launch with showcase sample entries (read-only)");
     println!("  --locked                  Start on the unlock screen");
+    println!("  --unlock-prompt           Show compact on-demand Unlock / App-Approval dialog");
+    println!("  --for-app <APP>           App name requesting vault access (with --unlock-prompt)");
     println!("  --dark / --light          Force Dark or Light theme");
     println!("  --locale <locale>         Override UI locale (en, fr, de, es, ja)");
     println!("  --headless-frames <N>     Render N frames headlessly for verification");
@@ -64,8 +68,14 @@ pub fn print_help() {
     println!("  ssh-export --vault <file> --title <T> --ssh-dir <DIR> [--name <N>] [--overwrite] [--password-env <VAR>]");
     println!("  ssh-agent  --vault <file> --socket <PATH> [--settings-dir <DIR>] [--password-env <VAR>]");
     println!("  ssh-agent-verify --socket <PATH>");
-    println!("  secret-daemon --vault <file> [--socket <PATH>] [--settings-dir <DIR>] [--password-env <VAR>]");
+    println!("  secret-daemon [--vault <file>] [--socket <PATH>] [--settings-dir <DIR>]");
+    println!("                [--persistent] [--no-app-approval] [--password-env <VAR>]");
     println!("  secret-status [--socket <PATH>] [--json]");
+    println!("  set-pin   [--vault <file>] [--settings-dir <DIR>] [--password-env <VAR>] [--pin-env <VAR>] [--fast-kdf]");
+    println!("  remove-pin [--settings-dir <DIR>]");
+    println!("  app-allow  --app <APP> [--settings-dir <DIR>]");
+    println!("  app-revoke --app <APP> [--settings-dir <DIR>]");
+    println!("  install-autostart");
     println!("  lock   [--settings-dir <DIR>]");
     println!("  status [--settings-dir <DIR>] [--json]");
     println!("  -h, --help                Show this help message");
@@ -87,6 +97,11 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "ssh-agent-verify"
             | "secret-daemon"
             | "secret-status"
+            | "set-pin"
+            | "remove-pin"
+            | "app-allow"
+            | "app-revoke"
+            | "install-autostart"
             | "lock"
             | "status"
     )
@@ -107,6 +122,11 @@ pub fn run_cli(cmd: &str, args: &[String]) -> Result<(), String> {
         "ssh-agent-verify" => cmd_ssh_agent_verify(args),
         "secret-daemon" => cmd_secret_daemon(args),
         "secret-status" => cmd_secret_status(args),
+        "set-pin" => cmd_set_pin(args),
+        "remove-pin" => cmd_remove_pin(args),
+        "app-allow" => cmd_app_allow(args),
+        "app-revoke" => cmd_app_revoke(args),
+        "install-autostart" => cmd_install_autostart(args),
         "lock" => cmd_lock(args),
         "status" => cmd_status(args),
         other => Err(format!("unknown subcommand '{other}'")),
@@ -621,7 +641,7 @@ fn cmd_secret_daemon(args: &[String]) -> Result<(), String> {
     let parsed = ParsedArgs::parse(
         args,
         &["--vault", "--socket", "--settings-dir", "--password-env"],
-        &[],
+        &["--persistent", "--no-app-approval"],
     )?;
     let path = parsed.vault_path();
     let socket = parsed
@@ -632,13 +652,109 @@ fn cmd_secret_daemon(args: &[String]) -> Result<(), String> {
         .val("--settings-dir")
         .map(PathBuf::from)
         .unwrap_or_else(default_state_dir);
+    let stop = Arc::new(AtomicBool::new(false));
+    if parsed.has("--persistent") || parsed.val("--password-env").is_none() {
+        println!(
+            "[OK] Serving persistent KDBX 4 Secret Store on {}",
+            socket.display()
+        );
+        return run_persistent_secret_daemon(
+            &socket,
+            &path,
+            &state_dir,
+            !parsed.has("--no-app-approval"),
+            stop,
+        );
+    }
     let master = read_secret_from_env_or_stdin(&parsed, "--password-env")?;
     println!(
         "[OK] Serving KDBX 4 Secret Store on {}",
         socket.display()
     );
-    let stop = Arc::new(AtomicBool::new(false));
     run_secret_daemon(&socket, &path, master, Some(&state_dir), stop)
+}
+
+fn cmd_set_pin(args: &[String]) -> Result<(), String> {
+    let parsed = ParsedArgs::parse(
+        args,
+        &["--vault", "--settings-dir", "--password-env", "--pin-env"],
+        &["--fast-kdf"],
+    )?;
+    let vault_path = parsed.vault_path();
+    let state_dir = parsed
+        .val("--settings-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_state_dir);
+    let master = read_secret_from_env_or_stdin(&parsed, "--password-env")?;
+    let pin_var = parsed
+        .val("--pin-env")
+        .ok_or("--pin-env <ENV_VAR> is required (4-8 digit Quick PIN)")?;
+    let pin_raw = std::env::var(pin_var)
+        .map_err(|_| format!("environment variable '{pin_var}' is not set"))?;
+    let mut vault = load_vault_file(&vault_path, &master)?;
+    let vname = vault.name.clone();
+    vault.zeroize_all();
+    let params = if parsed.has("--fast-kdf") {
+        PinWrapParams::fast_for_tests()
+    } else {
+        PinWrapParams::default()
+    };
+    save_quick_pin(&state_dir, &vname, &pin_raw, &master, params)?;
+    println!("[OK] Quick PIN configured for vault '{vname}' (5-attempt lockout).");
+    Ok(())
+}
+
+fn cmd_remove_pin(args: &[String]) -> Result<(), String> {
+    let parsed = ParsedArgs::parse(args, &["--settings-dir"], &[])?;
+    let state_dir = parsed
+        .val("--settings-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_state_dir);
+    remove_quick_pin(&state_dir);
+    println!("[OK] Quick PIN removed.");
+    Ok(())
+}
+
+fn cmd_app_allow(args: &[String]) -> Result<(), String> {
+    let parsed = ParsedArgs::parse(args, &["--app", "--settings-dir"], &[])?;
+    let app = parsed.val("--app").ok_or("--app <NAME> is required")?;
+    let state_dir = parsed
+        .val("--settings-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_state_dir);
+    let mut perms = AppPermissions::load_from_dir(&state_dir);
+    perms.grant(app);
+    perms.save_to_dir(&state_dir)?;
+    println!("[OK] Always Allow granted for '{app}'.");
+    Ok(())
+}
+
+fn cmd_app_revoke(args: &[String]) -> Result<(), String> {
+    let parsed = ParsedArgs::parse(args, &["--app", "--settings-dir"], &[])?;
+    let app = parsed.val("--app").ok_or("--app <NAME> is required")?;
+    let state_dir = parsed
+        .val("--settings-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_state_dir);
+    let mut perms = AppPermissions::load_from_dir(&state_dir);
+    perms.revoke(app);
+    perms.save_to_dir(&state_dir)?;
+    println!("[OK] Access revoked for '{app}'.");
+    Ok(())
+}
+
+fn cmd_install_autostart(_args: &[String]) -> Result<(), String> {
+    #[cfg(target_os = "haiku")]
+    let launch_dir = PathBuf::from("/boot/home/config/settings/boot/launch");
+    #[cfg(not(target_os = "haiku"))]
+    let launch_dir = std::env::temp_dir().join("renku-passwords-boot-launch");
+    std::fs::create_dir_all(&launch_dir)
+        .map_err(|e| format!("failed creating launch dir {}: {e}", launch_dir.display()))?;
+    let script_path = launch_dir.join("renku-secretsd");
+    let script = "#!/bin/sh\nexec /boot/system/bin/renku-passwords secret-daemon --persistent >/dev/null 2>&1 &\n";
+    renku_passwords_core::fs_util::atomic_write_file(&script_path, script.as_bytes(), 0o755, false)?;
+    println!("[OK] Installed boot autostart script: {}", script_path.display());
+    Ok(())
 }
 
 fn cmd_secret_status(args: &[String]) -> Result<(), String> {

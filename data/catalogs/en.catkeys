@@ -114,3 +114,15 @@ Digits	Passwords		Digits
 No Ambiguous	Passwords		No Ambiguous
 Capitalize	Passwords		Capitalize
 Include Number	Passwords		Include Number
+Quick PIN	Passwords		Quick PIN
+Use Master Password	Passwords		Use Master Password
+Use Quick PIN	Passwords		Use Quick PIN
+Always allow	Passwords		Always allow
+Allow & Unlock	Passwords		Allow & Unlock
+{app} wants to access your saved secrets.	Passwords		{app} wants to access your saved secrets.
+Set Quick PIN…	Passwords		Set Quick PIN…
+Remove Quick PIN	Passwords		Remove Quick PIN
+Set Quick PIN	Passwords		Set Quick PIN
+Enter a 4–8 digit PIN to unlock your vault quickly (5-attempt lockout).	Passwords		Enter a 4–8 digit PIN to unlock your vault quickly (5-attempt lockout).
+Quick PIN saved.	Passwords		Quick PIN saved.
+Quick PIN removed.	Passwords		Quick PIN removed.

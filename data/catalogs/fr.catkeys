@@ -114,3 +114,15 @@ Digits	Passwords		Chiffres
 No Ambiguous	Passwords		Sans ambigus
 Capitalize	Passwords		Majuscules
 Include Number	Passwords		Inclure un chiffre
+Quick PIN	Passwords		Code PIN rapide
+Use Master Password	Passwords		Utiliser le mot de passe principal
+Use Quick PIN	Passwords		Utiliser le code PIN rapide
+Always allow	Passwords		Toujours autoriser
+Allow & Unlock	Passwords		Autoriser et déverrouiller
+{app} wants to access your saved secrets.	Passwords		{app} souhaite accéder à vos secrets enregistrés.
+Set Quick PIN…	Passwords		Définir un code PIN rapide…
+Remove Quick PIN	Passwords		Supprimer le code PIN rapide
+Set Quick PIN	Passwords		Définir un code PIN rapide
+Enter a 4–8 digit PIN to unlock your vault quickly (5-attempt lockout).	Passwords		Saisissez un code PIN de 4 à 8 chiffres pour déverrouiller rapidement (blocage après 5 essais).
+Quick PIN saved.	Passwords		Code PIN rapide enregistré.
+Quick PIN removed.	Passwords		Code PIN rapide supprimé.

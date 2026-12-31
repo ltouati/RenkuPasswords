@@ -38,9 +38,14 @@ use renku_passwords_core::model::{
     CategoryFilter, EntryKind, Vault, VaultEntry, default_vault_path, discover_kdbx_files,
     format_relative_age, now_unix_secs,
 };
+use renku_passwords_core::pin::{
+    PinWrapParams, quick_pin_status, remove_quick_pin, save_quick_pin, validate_pin_format,
+    verify_and_unwrap_pin,
+};
 use renku_passwords_core::secret::{SecretString, constant_time_eq_bytes, secret_sha256};
 use renku_passwords_core::secret_store::{
-    SecretStoreBridge, default_secret_socket_path, handle_vault_secret_request,
+    SecretRequest, SecretStoreBridge, default_secret_socket_path, handle_vault_secret_request,
+    send_secret_request,
 };
 use renku_passwords_core::ssh::{SshKeyPair, export_keypair_to_ssh_dir, generate_ed25519_keypair};
 use renku_passwords_core::state::{LockState, PasswordSettings, default_state_dir};
@@ -67,6 +72,8 @@ enum PwCmd {
     PurgeSelected,
     OpenAudit,
     OpenGenerator,
+    SetQuickPin,
+    RemoveQuickPin,
     FilterAll,
     FilterTotp,
     FilterSsh,
@@ -86,6 +93,7 @@ enum ActiveField {
     EditTotp,
     EditApiToken,
     EditNotes,
+    QuickPinInput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +110,7 @@ enum ActiveModal {
     Audit,
     EditItem { editing_id: Option<String> },
     ConfirmPurge { entry_id: String, title: String },
+    SetQuickPin,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -190,6 +199,11 @@ pub struct PasswordsView {
     toast_msg: Option<(String, Instant)>,
     now_unix: u64,
     secret_bridge: Option<SecretStoreBridge>,
+    daemon_external: bool,
+    pin_configured: bool,
+    use_pin_unlock: bool,
+    pin_draft: SecretString,
+    pin_error: Option<String>,
 }
 
 impl Drop for PasswordsView {
@@ -201,9 +215,10 @@ impl Drop for PasswordsView {
             mp.clear();
         }
         self.master_input.clear();
+        self.pin_draft.clear();
         self.draft.clear_secrets();
         self.gen_preview.clear();
-        if !self.demo_mode && self.unlocked {
+        if !self.demo_mode && self.unlocked && !self.daemon_external {
             let _ = LockState::request_lock(&self.state_dir);
         }
     }
@@ -267,12 +282,18 @@ impl PasswordsView {
             LockState::load_from_dir(&state_dir).lock_seq
         };
 
-        let secret_bridge = if demo_mode {
+        let secret_sock = default_secret_socket_path();
+        let daemon_external = !demo_mode
+            && secret_sock.exists()
+            && send_secret_request(&secret_sock, &SecretRequest::Status).is_ok();
+        let secret_bridge = if demo_mode || daemon_external {
             None
         } else {
-            SecretStoreBridge::start(default_secret_socket_path()).ok()
+            SecretStoreBridge::start(secret_sock).ok()
         };
         let has_secret_bridge = secret_bridge.is_some();
+        let pin_configured = !demo_mode && quick_pin_status(&state_dir).configured;
+        let use_pin_unlock = pin_configured && vault_exists_cached;
 
         let mut view = Self {
             theme,
@@ -313,6 +334,11 @@ impl PasswordsView {
             toast_msg: None,
             now_unix: now_unix_secs(),
             secret_bridge,
+            daemon_external,
+            pin_configured,
+            use_pin_unlock,
+            pin_draft: SecretString::default(),
+            pin_error: None,
         };
         view.rebuild_menus();
 
@@ -414,6 +440,7 @@ impl PasswordsView {
                     ActiveField::EditTotp => self.draft.totp_uri.clear(),
                     ActiveField::EditApiToken => self.draft.api_token.clear(),
                     ActiveField::EditNotes => self.draft.notes.clear(),
+                    ActiveField::QuickPinInput => self.pin_draft.clear(),
                     ActiveField::None => {}
                 }
                 cx.notify();
@@ -446,6 +473,7 @@ impl PasswordsView {
                         ActiveModal::Audit => "audit",
                         ActiveModal::EditItem { .. } => "edit_item",
                         ActiveModal::ConfirmPurge { .. } => "confirm_purge",
+                        ActiveModal::SetQuickPin => "set_quick_pin",
                     };
                     let entries = self.vault.as_ref().map_or(0, Vault::active_count);
                     let deleted = self.vault.as_ref().map_or(0, Vault::deleted_count);
@@ -516,6 +544,7 @@ impl PasswordsView {
                 } else {
                     match self.active_field {
                         ActiveField::MasterPassword => self.unlock_vault(cx),
+                        ActiveField::QuickPinInput => self.commit_quick_pin(cx),
                         ActiveField::EditTitle
                         | ActiveField::EditUser
                         | ActiveField::EditPassword
@@ -605,6 +634,8 @@ impl PasswordsView {
 
     fn close_modal(&mut self) {
         self.draft.clear_secrets();
+        self.pin_draft.clear();
+        self.pin_error = None;
         self.reveal_edit_secrets = false;
         self.modal = ActiveModal::None;
         self.active_field = if self.unlocked {
@@ -742,6 +773,17 @@ impl PasswordsView {
             (
                 MenuItem::action(self.tr("Security Audit…")).with_enabled(unlocked),
                 Some(PwCmd::OpenAudit),
+            ),
+            (MenuItem::Separator, None),
+            (
+                MenuItem::action(self.tr("Set Quick PIN…"))
+                    .with_enabled(unlocked && !self.demo_mode),
+                Some(PwCmd::SetQuickPin),
+            ),
+            (
+                MenuItem::action(self.tr("Remove Quick PIN"))
+                    .with_enabled(unlocked && !self.demo_mode && self.pin_configured),
+                Some(PwCmd::RemoveQuickPin),
             ),
             (MenuItem::Separator, None),
             (
@@ -889,7 +931,23 @@ impl PasswordsView {
             return;
         }
 
-        let pw = self.master_input.clone();
+        let pw = if self.use_pin_unlock && self.pin_configured && self.vault_path.exists() {
+            match verify_and_unwrap_pin(&self.state_dir, self.master_input.expose()) {
+                Ok(unwrapped) => unwrapped,
+                Err(err) => {
+                    self.master_input.clear();
+                    self.pin_configured = quick_pin_status(&self.state_dir).configured;
+                    if !self.pin_configured {
+                        self.use_pin_unlock = false;
+                    }
+                    self.unlock_error = Some(err);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            self.master_input.clone()
+        };
         // Always load if the vault file already exists; never silently overwrite!
         let res = if self.vault_path.exists() {
             load_vault_file(&self.vault_path, &pw)
@@ -910,6 +968,14 @@ impl PasswordsView {
                 let first = v.entries.iter().find(|e| !e.deleted).map(VaultEntry::id_hex);
                 let _ = LockState::mark_unlocked(&self.state_dir, &v.name, v.active_count());
                 self.last_known_lock_seq = LockState::load_from_dir(&self.state_dir).lock_seq;
+                if self.daemon_external {
+                    let _ = send_secret_request(
+                        &default_secret_socket_path(),
+                        &SecretRequest::Unlock {
+                            password: pw.clone(),
+                        },
+                    );
+                }
                 self.vault = Some(v);
                 self.master_password = Some(pw);
                 self.master_input.clear();
@@ -934,6 +1000,8 @@ impl PasswordsView {
             mp.clear();
         }
         self.master_input.clear();
+        self.pin_draft.clear();
+        self.pin_error = None;
         self.draft.clear_secrets();
         self.gen_preview.clear();
         self.unlocked = false;
@@ -955,7 +1023,12 @@ impl PasswordsView {
         self.clipboard_timer = None;
         if !self.demo_mode {
             let _ = LockState::request_lock(&self.state_dir);
+            if self.daemon_external {
+                let _ = send_secret_request(&default_secret_socket_path(), &SecretRequest::Lock);
+            }
             self.last_known_lock_seq = LockState::load_from_dir(&self.state_dir).lock_seq;
+            self.pin_configured = quick_pin_status(&self.state_dir).configured;
+            self.use_pin_unlock = self.pin_configured && self.vault_exists_cached;
         }
         self.refresh_vault_discovery_cache();
         self.rebuild_menus();
@@ -1181,7 +1254,9 @@ impl PasswordsView {
             PwCmd::ExportSsh => self.export_selected_ssh_key(cx),
             PwCmd::LockVault => self.lock_vault(cx),
             PwCmd::Quit => {
-                self.lock_vault(cx);
+                if !self.daemon_external {
+                    self.lock_vault(cx);
+                }
                 cx.quit();
             }
             PwCmd::CopyUser => {
@@ -1272,6 +1347,26 @@ impl PasswordsView {
                     cx.notify();
                 }
             }
+            PwCmd::SetQuickPin => {
+                if self.unlocked && !self.demo_mode {
+                    self.pin_draft.clear();
+                    self.pin_error = None;
+                    self.modal = ActiveModal::SetQuickPin;
+                    self.active_field = ActiveField::QuickPinInput;
+                    cx.notify();
+                }
+            }
+            PwCmd::RemoveQuickPin => {
+                if self.unlocked && !self.demo_mode {
+                    remove_quick_pin(&self.state_dir);
+                    self.pin_configured = false;
+                    self.use_pin_unlock = false;
+                    let msg = self.tr("Quick PIN removed.").to_string();
+                    self.show_toast(msg);
+                    self.rebuild_menus();
+                    cx.notify();
+                }
+            }
             PwCmd::FilterAll => self.set_category(CategoryFilter::All, cx),
             PwCmd::FilterTotp => self.set_category(CategoryFilter::Totp, cx),
             PwCmd::FilterSsh => self.set_category(CategoryFilter::SshKeys, cx),
@@ -1294,6 +1389,42 @@ impl PasswordsView {
         self.persist_vault_if_writable();
         self.ensure_valid_selection();
         self.rebuild_menus();
+        cx.notify();
+    }
+
+    fn commit_quick_pin(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = validate_pin_format(self.pin_draft.expose()) {
+            self.pin_error = Some(err);
+            cx.notify();
+            return;
+        }
+        let Some(ref mp) = self.master_password else {
+            self.pin_error = Some(self.tr("Master password cannot be empty.").to_string());
+            cx.notify();
+            return;
+        };
+        let vname = self
+            .vault
+            .as_ref()
+            .map_or_else(|| self.settings.active_vault_name.clone(), |v| v.name.clone());
+        match save_quick_pin(
+            &self.state_dir,
+            &vname,
+            self.pin_draft.expose(),
+            mp,
+            PinWrapParams::default(),
+        ) {
+            Ok(()) => {
+                self.pin_configured = true;
+                self.close_modal();
+                let msg = self.tr("Quick PIN saved.").to_string();
+                self.show_toast(msg);
+                self.rebuild_menus();
+            }
+            Err(err) => {
+                self.pin_error = Some(err);
+            }
+        }
         cx.notify();
     }
 
@@ -1430,6 +1561,14 @@ impl PasswordsView {
             ActiveField::EditTotp => self.draft.totp_uri.push_str(&clean),
             ActiveField::EditApiToken => self.draft.api_token.push_str(&clean),
             ActiveField::EditNotes => self.draft.notes.push_str(&clean),
+            ActiveField::QuickPinInput => {
+                for c in clean.chars().filter(char::is_ascii_digit) {
+                    if self.pin_draft.len() < 8 {
+                        let mut buf = [0u8; 4];
+                        self.pin_draft.push_str(c.encode_utf8(&mut buf));
+                    }
+                }
+            }
         }
     }
 
@@ -1462,6 +1601,9 @@ impl PasswordsView {
             }
             ActiveField::EditNotes => {
                 self.draft.notes.pop();
+            }
+            ActiveField::QuickPinInput => {
+                self.pin_draft.pop();
             }
         }
     }
@@ -3172,8 +3314,13 @@ impl PasswordsView {
         } else {
             self.tr_fmt("{vault} ({n} vaults)", &[("{vault}", &vault_label), ("{n}", &v_cnt)])
         };
+        let pin_mode = self.use_pin_unlock && self.pin_configured && vault_exists;
         let masked = if self.master_input.is_empty() {
-            self.tr("Master Password").to_string()
+            if pin_mode {
+                self.tr("Quick PIN").to_string()
+            } else {
+                self.tr("Master Password").to_string()
+            }
         } else {
             "•".repeat(self.master_input.len())
         };
@@ -3252,6 +3399,38 @@ impl PasswordsView {
                             .child(masked),
                     ),
             );
+
+        if self.pin_configured && vault_exists {
+            let toggle_text = if pin_mode {
+                self.tr("Use Master Password").to_string()
+            } else {
+                self.tr("Use Quick PIN").to_string()
+            };
+            card = card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("pw-toggle-pin-mode")
+                            .text_size(px(small_sz))
+                            .text_color(rgb(accent_blue))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    this.use_pin_unlock = !this.use_pin_unlock;
+                                    this.master_input.clear();
+                                    this.unlock_error = None;
+                                    this.active_field = ActiveField::MasterPassword;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(toggle_text),
+                    ),
+            );
+        }
 
         if let Some(ref err) = self.unlock_error {
             card = card.child(
@@ -4425,6 +4604,116 @@ impl PasswordsView {
                                         }),
                                     )
                                     .child(self.tr("Purge Permanently").to_string()),
+                            ),
+                    )
+            }
+            ActiveModal::SetQuickPin => {
+                let masked_pin = if self.pin_draft.is_empty() {
+                    self.tr("Quick PIN").to_string()
+                } else {
+                    "•".repeat(self.pin_draft.len())
+                };
+                div()
+                    .w(px(s(400.0)))
+                    .p(px(s(20.0)))
+                    .rounded(px(12.0))
+                    .bg(rgb(bg_card))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(s(12.0)))
+                    .child(
+                        div()
+                            .text_size(px((font_sz * 1.2).round()))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(fg))
+                            .child(self.tr("Set Quick PIN").to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(small_sz))
+                            .text_color(rgb(muted))
+                            .child(
+                                self.tr("Enter a 4–8 digit PIN to unlock your vault quickly (5-attempt lockout).")
+                                    .to_string(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("quick-pin-input")
+                            .w_full()
+                            .h(px(s(32.0)))
+                            .px(px(s(10.0)))
+                            .rounded(px(7.0))
+                            .bg(rgb(if dark { 0x1E2024 } else { 0xF5F6F8 }))
+                            .border_1()
+                            .border_color(rgb(accent_blue))
+                            .flex()
+                            .items_center()
+                            .text_size(px(font_sz))
+                            .text_color(rgb(if self.pin_draft.is_empty() {
+                                muted
+                            } else {
+                                fg
+                            }))
+                            .child(masked_pin),
+                    )
+                    .when_some(self.pin_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .text_size(px(small_sz))
+                                .text_color(rgb(if dark { 0xFF8585 } else { 0xB42318 }))
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(s(8.0)))
+                            .child(
+                                div()
+                                    .id("pin-cancel")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(12.0)))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(small_sz))
+                                    .text_color(rgb(fg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.close_modal();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.tr("Cancel").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("pin-save")
+                                    .h(px(s(28.0)))
+                                    .px(px(s(14.0)))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(accent_blue))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(small_sz))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.commit_quick_pin(cx);
+                                        }),
+                                    )
+                                    .child(self.tr("Save").to_string()),
                             ),
                     )
             }

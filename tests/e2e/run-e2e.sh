@@ -221,6 +221,40 @@ case_secret_store_daemon_and_lock() {
   ! kill -0 "$DAEMON_PID" 2>/dev/null
   wait "$DAEMON_PID" 2>/dev/null || true
   test ! -e "$SEC_SOCK"
+
+  # Persistent daemon mode + Quick PIN + per-app approval + compact --unlock-prompt render
+  export PW_PIN="246810"
+  /boot/system/bin/renku-passwords set-pin \
+    --vault "$VAULT" --password-env PW_MASTER --pin-env PW_PIN --settings-dir "$WORK/state"
+  /boot/system/bin/renku-passwords app-allow --app "RenkuCalendar" --settings-dir "$WORK/state"
+
+  local PERS_SOCK="$WORK/secrets_persistent.sock"
+  rm -f "$PERS_SOCK"
+  /boot/system/bin/renku-passwords secret-daemon --persistent \
+    --vault "$VAULT" --socket "$PERS_SOCK" --settings-dir "$WORK/state" \
+    > /tmp/pw_secret_persistent.log 2>&1 &
+  local PERS_PID=$!
+  for _ in $(seq 1 30); do
+    test -S "$PERS_SOCK" && break
+    sleep 0.2
+  done
+  test -S "$PERS_SOCK"
+
+  PST_OUT="$(/boot/system/bin/renku-passwords secret-status --socket "$PERS_SOCK" --json)"
+  echo "$PST_OUT" | grep -q '"unlocked": false'
+  echo "$PST_OUT" | grep -q '"pin_configured": true'
+
+  # Compact on-demand Unlock & App-Approval prompt headless render (exit code 1 on headless cancel is expected)
+  RENKU_PASSWORDS_SOCKET="$PERS_SOCK" /boot/system/apps/Passwords \
+    --unlock-prompt --for-app RenkuCalendar --vault "$VAULT" --settings-dir "$WORK/state" \
+    --light --locale en --headless-frames 2 || true
+
+  kill "$PERS_PID" 2>/dev/null || true
+  wait "$PERS_PID" 2>/dev/null || true
+  rm -f "$PERS_SOCK"
+
+  /boot/system/bin/renku-passwords remove-pin --settings-dir "$WORK/state"
+  /boot/system/bin/renku-passwords app-revoke --app "RenkuCalendar" --settings-dir "$WORK/state"
 }
 
 case_control_center_widget_and_spotlight_plugin() {

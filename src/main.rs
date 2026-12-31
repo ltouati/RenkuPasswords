@@ -8,10 +8,13 @@ use gpui_renku::RenkuPlatform;
 use renku_kit::HaikuTheme;
 use renku_passwords::cli::{is_cli_subcommand, print_help, run_cli};
 use renku_passwords::ui::{PasswordsLaunchConfig, PasswordsView};
+use renku_passwords::unlock_prompt::{UnlockPromptConfig, UnlockPromptView};
 use renku_passwords_core::i18n::Catalog;
 use renku_passwords_core::model::APP_SIGNATURE;
+use std::cell::Cell;
 use std::path::{Component, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -38,6 +41,8 @@ fn main() -> ExitCode {
     let mut e2e_actions_path: Option<PathBuf> = None;
     let mut demo_mode = false;
     let mut start_locked = false;
+    let mut unlock_prompt = false;
+    let mut for_app: Option<String> = None;
     let mut headless_frames: Option<u32> = None;
 
     let mut i = 0;
@@ -51,6 +56,15 @@ fn main() -> ExitCode {
             "--light" => force_dark = Some(false),
             "--demo" => demo_mode = true,
             "--locked" => start_locked = true,
+            "--unlock-prompt" => unlock_prompt = true,
+            "--for-app" => {
+                let Some(v) = raw_args.get(i + 1) else {
+                    eprintln!("[ERROR] missing value for --for-app");
+                    return ExitCode::FAILURE;
+                };
+                for_app = Some(v.clone());
+                i += 1;
+            }
             "--locale" => {
                 let Some(v) = raw_args.get(i + 1) else {
                     eprintln!("[ERROR] missing value for --locale");
@@ -129,6 +143,9 @@ fn main() -> ExitCode {
         }
     };
 
+    let prompt_succeeded = Rc::new(Cell::new(!unlock_prompt));
+    let prompt_succeeded_app = Rc::clone(&prompt_succeeded);
+
     Application::with_platform(platform).run(move |cx| {
         let mut theme = match force_dark {
             Some(true) => HaikuTheme::dark(),
@@ -143,6 +160,36 @@ fn main() -> ExitCode {
         }
 
         let ui_scale = (theme.plain_font_size / 12.0).clamp(1.0, 2.0);
+        if unlock_prompt {
+            let win_w = (440.0 * ui_scale).round();
+            let win_h = (250.0 * ui_scale).round();
+            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+            let window_title = catalog.tr("Unlock Passwords").to_string();
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(window_title.into()),
+                    ..Default::default()
+                }),
+                focus: true,
+                show: true,
+                ..Default::default()
+            };
+            let cfg = UnlockPromptConfig {
+                for_app,
+                vault_path,
+                settings_dir,
+                socket_path: None,
+            };
+            let ok_flag = Rc::clone(&prompt_succeeded_app);
+            cx.open_window(options, move |window, cx| {
+                window.set_rem_size(px(16.0 * ui_scale));
+                cx.new(|cx| UnlockPromptView::new(theme, catalog, cfg, ok_flag, window, cx))
+            })
+            .detach();
+            return;
+        }
+
         let (max_w, max_h) = cx
             .primary_display()
             .map(|d| {
@@ -183,5 +230,9 @@ fn main() -> ExitCode {
         .detach();
     });
 
-    ExitCode::SUCCESS
+    if prompt_succeeded.get() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }

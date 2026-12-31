@@ -114,3 +114,15 @@ Digits	Passwords		数字
 No Ambiguous	Passwords		紛らわしい文字を除く
 Capitalize	Passwords		大文字化
 Include Number	Passwords		数字を含める
+Quick PIN	Passwords		クイックPIN
+Use Master Password	Passwords		マスターパスワードを使用
+Use Quick PIN	Passwords		クイックPINを使用
+Always allow	Passwords		常に許可
+Allow & Unlock	Passwords		許可してロック解除
+{app} wants to access your saved secrets.	Passwords		{app} が保存済みのシークレットへのアクセスを要求しています。
+Set Quick PIN…	Passwords		クイックPINを設定…
+Remove Quick PIN	Passwords		クイックPINを削除
+Set Quick PIN	Passwords		クイックPINを設定
+Enter a 4–8 digit PIN to unlock your vault quickly (5-attempt lockout).	Passwords		すばやくロック解除するための4〜8桁のPINを入力してください（5回失敗でロックアウト）。
+Quick PIN saved.	Passwords		クイックPINを保存しました。
+Quick PIN removed.	Passwords		クイックPINを削除しました。

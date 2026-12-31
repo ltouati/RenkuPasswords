@@ -18,11 +18,12 @@
 //! - When the vault is locked (or `LockState::request_lock` increments `lock_seq`), requests are
 //!   rejected immediately and all in-memory secrets are zeroized.
 
-use crate::fs_util::ensure_private_dir;
+use crate::fs_util::{atomic_write_file, ensure_private_dir, read_regular_text_bounded};
 use crate::kdbx4::{KdbxSaveOptions, load_vault_file, save_vault_file};
 use crate::model::{EntryKind, Vault, VaultEntry, now_unix_secs};
+use crate::pin::{quick_pin_status, verify_and_unwrap_pin};
 use crate::secret::SecretString;
-use crate::state::LockState;
+use crate::state::{LockState, PasswordSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -34,13 +35,67 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 pub const APP_GROUP_NAME: &str = "RenkuOS Apps";
 const KEY_MARKER_PREFIX: &str = "renku-secret-key: ";
+const APP_PERMISSIONS_FILE: &str = "app_permissions.json";
 const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Per-app "Always Allow" namespace grant stored in `<settings_dir>/app_permissions.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppGrant {
+    pub allowed: bool,
+    pub granted_at_unix: u64,
+}
+
+/// Manages per-app access approvals so each app can only ever access its own `<app>/*` namespace.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppPermissions {
+    pub version: u32,
+    #[serde(default)]
+    pub apps: BTreeMap<String, AppGrant>,
+}
+
+impl AppPermissions {
+    pub fn load_from_dir(state_dir: &Path) -> Self {
+        let path = state_dir.join(APP_PERMISSIONS_FILE);
+        read_regular_text_bounded(&path, MAX_IPC_LINE_BYTES)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .unwrap_or(Self {
+                version: 1,
+                apps: BTreeMap::new(),
+            })
+    }
+
+    pub fn save_to_dir(&self, state_dir: &Path) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("serialize app_permissions.json failed: {e}"))?;
+        atomic_write_file(&state_dir.join(APP_PERMISSIONS_FILE), json.as_bytes(), 0o600, true)
+    }
+
+    pub fn is_allowed(&self, app: &str) -> bool {
+        self.apps.get(app).is_some_and(|g| g.allowed)
+    }
+
+    pub fn grant(&mut self, app: &str) {
+        self.version = 1;
+        self.apps.insert(
+            app.to_string(),
+            AppGrant {
+                allowed: true,
+                granted_at_unix: now_unix_secs(),
+            },
+        );
+    }
+
+    pub fn revoke(&mut self, app: &str) -> bool {
+        self.apps.remove(app).is_some()
+    }
+}
 
 /// Returns the default Unix socket path for the RenkuPasswords System Secret Store.
 pub fn default_secret_socket_path() -> PathBuf {
@@ -88,6 +143,18 @@ mod secret_serde {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SecretRequest {
     Status,
+    Unlock {
+        #[serde(with = "secret_serde")]
+        password: SecretString,
+    },
+    UnlockPin {
+        #[serde(with = "secret_serde")]
+        pin: SecretString,
+    },
+    Lock,
+    ApproveApp {
+        app: String,
+    },
     Get {
         app: String,
         key: String,
@@ -121,6 +188,10 @@ impl fmt::Debug for SecretRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Status => f.write_str("Status"),
+            Self::Unlock { .. } => f.write_str("Unlock([REDACTED])"),
+            Self::UnlockPin { .. } => f.write_str("UnlockPin([REDACTED])"),
+            Self::Lock => f.write_str("Lock"),
+            Self::ApproveApp { app } => f.debug_struct("ApproveApp").field("app", app).finish(),
             Self::Get { app, key } => f.debug_struct("Get").field("app", app).field("key", key).finish(),
             Self::Set { app, key, title, .. } => f
                 .debug_struct("Set")
@@ -151,6 +222,10 @@ pub struct SecretResponse {
     pub ok: bool,
     #[serde(default)]
     pub unlocked: bool,
+    #[serde(default)]
+    pub approval_required: bool,
+    #[serde(default)]
+    pub pin_configured: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vault: String,
     #[serde(default)]
@@ -178,6 +253,8 @@ impl fmt::Debug for SecretResponse {
         f.debug_struct("SecretResponse")
             .field("ok", &self.ok)
             .field("unlocked", &self.unlocked)
+            .field("approval_required", &self.approval_required)
+            .field("pin_configured", &self.pin_configured)
             .field("vault", &self.vault)
             .field("found", &self.found)
             .field("title", &self.title)
@@ -203,6 +280,19 @@ impl SecretResponse {
             unlocked: false,
             vault: vault_name.to_string(),
             error: Some("Passwords vault is locked. Unlock Passwords to access saved secrets.".to_string()),
+            ..Self::default()
+        }
+    }
+
+    pub fn approval_required(app: &str, vault_name: &str, unlocked: bool) -> Self {
+        Self {
+            ok: false,
+            unlocked,
+            approval_required: true,
+            vault: vault_name.to_string(),
+            error: Some(format!(
+                "App '{app}' has not been approved to access your Passwords vault yet."
+            )),
             ..Self::default()
         }
     }
@@ -276,6 +366,13 @@ pub fn handle_vault_secret_request(
                 )
             }
         }
+        SecretRequest::Unlock { .. }
+        | SecretRequest::UnlockPin { .. }
+        | SecretRequest::Lock
+        | SecretRequest::ApproveApp { .. } => (
+            SecretResponse::err("operation only supported by persistent daemon"),
+            false,
+        ),
         SecretRequest::Get { app, key } => {
             if !is_valid_ident(&app) || !is_valid_ident(&key) {
                 return (SecretResponse::err("invalid secret app or key"), false);
@@ -648,6 +745,260 @@ pub fn run_secret_daemon(
     Ok(())
 }
 
+/// Runs the always-on background System Secret Store daemon (`renku-passwords secret-daemon --persistent`).
+///
+/// Starts in the **Locked** state (zero secrets in RAM), stays alive across lock/unlock cycles,
+/// supports Master Password and 6-digit Quick PIN unlock, enforces per-app "Always Allow" namespace
+/// isolation (`app_permissions.json`), and automatically zeroizes RAM on idle timeout or
+/// `LockState::request_lock`.
+pub fn run_persistent_secret_daemon(
+    socket_path: &Path,
+    vault_path: &Path,
+    state_dir: &Path,
+    enforce_app_approval: bool,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let listener = bind_private_unix_listener(socket_path)?;
+    let mut vault: Option<Vault> = None;
+    let mut master_password: Option<SecretString> = None;
+    let mut last_activity = Instant::now();
+    let mut last_lock_seq = LockState::load_from_dir(state_dir).lock_seq;
+    let default_vault_name = vault_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Personal")
+        .to_string();
+
+    while !stop.load(Ordering::Acquire) {
+        let cur_lock = LockState::load_from_dir(state_dir);
+        if cur_lock.lock_seq != last_lock_seq {
+            last_lock_seq = cur_lock.lock_seq;
+            zeroize_daemon_session(&mut vault, &mut master_password);
+        }
+        if vault.is_some() {
+            let mins = PasswordSettings::load_from_dir(state_dir).auto_lock_minutes;
+            if last_activity.elapsed() >= Duration::from_secs(u64::from(mins) * 60) {
+                zeroize_daemon_session(&mut vault, &mut master_password);
+                let _ = LockState::request_lock(state_dir);
+                last_lock_seq = LockState::load_from_dir(state_dir).lock_seq;
+            }
+        }
+
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
+                let resp = match read_request_line(&stream) {
+                    Ok(req) => handle_persistent_daemon_request(
+                        req,
+                        vault_path,
+                        state_dir,
+                        &default_vault_name,
+                        enforce_app_approval,
+                        &mut vault,
+                        &mut master_password,
+                        &mut last_activity,
+                        &mut last_lock_seq,
+                    ),
+                    Err(err) => SecretResponse::err(err),
+                };
+                write_response_line(&mut stream, &resp);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break,
+        }
+    }
+
+    zeroize_daemon_session(&mut vault, &mut master_password);
+    if let Ok(meta) = std::fs::symlink_metadata(socket_path)
+        && meta.file_type().is_socket()
+    {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    Ok(())
+}
+
+fn zeroize_daemon_session(vault: &mut Option<Vault>, master_password: &mut Option<SecretString>) {
+    if let Some(mut v) = vault.take() {
+        v.zeroize_all();
+    }
+    if let Some(mut mp) = master_password.take() {
+        mp.clear();
+    }
+}
+
+fn req_app_name(req: &SecretRequest) -> Option<&str> {
+    match req {
+        SecretRequest::Get { app, .. }
+        | SecretRequest::Set { app, .. }
+        | SecretRequest::Delete { app, .. }
+        | SecretRequest::List { app } => Some(app.as_str()),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_persistent_daemon_request(
+    req: SecretRequest,
+    vault_path: &Path,
+    state_dir: &Path,
+    default_vault_name: &str,
+    enforce_app_approval: bool,
+    vault: &mut Option<Vault>,
+    master_password: &mut Option<SecretString>,
+    last_activity: &mut Instant,
+    last_lock_seq: &mut u64,
+) -> SecretResponse {
+    let pin_configured = quick_pin_status(state_dir).configured;
+    match req {
+        SecretRequest::Status => {
+            let mut resp = SecretResponse {
+                ok: true,
+                unlocked: vault.is_some(),
+                pin_configured,
+                vault: vault
+                    .as_ref()
+                    .map_or_else(|| default_vault_name.to_string(), |v| v.name.clone()),
+                ..SecretResponse::default()
+            };
+            resp.pin_configured = pin_configured;
+            resp
+        }
+        SecretRequest::Lock => {
+            zeroize_daemon_session(vault, master_password);
+            let _ = LockState::request_lock(state_dir);
+            *last_lock_seq = LockState::load_from_dir(state_dir).lock_seq;
+            SecretResponse {
+                ok: true,
+                unlocked: false,
+                pin_configured,
+                vault: default_vault_name.to_string(),
+                ..SecretResponse::default()
+            }
+        }
+        SecretRequest::Unlock { password } => {
+            match load_vault_file(vault_path, &password) {
+                Ok(v) => {
+                    let vname = v.name.clone();
+                    let _ = LockState::mark_unlocked(state_dir, &vname, v.active_count());
+                    *last_lock_seq = LockState::load_from_dir(state_dir).lock_seq;
+                    zeroize_daemon_session(vault, master_password);
+                    *vault = Some(v);
+                    *master_password = Some(password);
+                    *last_activity = Instant::now();
+                    SecretResponse {
+                        ok: true,
+                        unlocked: true,
+                        pin_configured,
+                        vault: vname,
+                        ..SecretResponse::default()
+                    }
+                }
+                Err(err) => SecretResponse::err(err),
+            }
+        }
+        SecretRequest::UnlockPin { pin } => {
+            let unwrapped = match verify_and_unwrap_pin(state_dir, pin.expose()) {
+                Ok(pw) => pw,
+                Err(err) => {
+                    let mut resp = SecretResponse::err(err);
+                    resp.pin_configured = quick_pin_status(state_dir).configured;
+                    return resp;
+                }
+            };
+            match load_vault_file(vault_path, &unwrapped) {
+                Ok(v) => {
+                    let vname = v.name.clone();
+                    let _ = LockState::mark_unlocked(state_dir, &vname, v.active_count());
+                    *last_lock_seq = LockState::load_from_dir(state_dir).lock_seq;
+                    zeroize_daemon_session(vault, master_password);
+                    *vault = Some(v);
+                    *master_password = Some(unwrapped);
+                    *last_activity = Instant::now();
+                    SecretResponse {
+                        ok: true,
+                        unlocked: true,
+                        pin_configured: true,
+                        vault: vname,
+                        ..SecretResponse::default()
+                    }
+                }
+                Err(err) => SecretResponse::err(err),
+            }
+        }
+        SecretRequest::ApproveApp { app } => {
+            if !is_valid_ident(&app) {
+                return SecretResponse::err("invalid app identifier");
+            }
+            if vault.is_none() {
+                let mut resp = SecretResponse::locked(default_vault_name);
+                resp.pin_configured = pin_configured;
+                return resp;
+            }
+            let mut perms = AppPermissions::load_from_dir(state_dir);
+            perms.grant(&app);
+            if let Err(err) = perms.save_to_dir(state_dir) {
+                return SecretResponse::err(err);
+            }
+            *last_activity = Instant::now();
+            SecretResponse {
+                ok: true,
+                unlocked: true,
+                pin_configured,
+                vault: vault
+                    .as_ref()
+                    .map_or_else(|| default_vault_name.to_string(), |v| v.name.clone()),
+                ..SecretResponse::default()
+            }
+        }
+        other => {
+            if let Some(app_name) = req_app_name(&other) {
+                if !is_valid_ident(app_name) {
+                    return SecretResponse::err("invalid secret app identifier");
+                }
+                if vault.is_none() {
+                    let mut resp = SecretResponse::locked(default_vault_name);
+                    resp.pin_configured = pin_configured;
+                    return resp;
+                }
+                if enforce_app_approval {
+                    let perms = AppPermissions::load_from_dir(state_dir);
+                    if !perms.is_allowed(app_name) {
+                        let vname = vault
+                            .as_ref()
+                            .map_or(default_vault_name, |v| v.name.as_str());
+                        let mut resp = SecretResponse::approval_required(app_name, vname, true);
+                        resp.pin_configured = pin_configured;
+                        return resp;
+                    }
+                }
+            }
+            let vname = vault
+                .as_ref()
+                .map_or_else(|| default_vault_name.to_string(), |v| v.name.clone());
+            let (mut resp, mutated) = handle_vault_secret_request(vault.as_mut(), &vname, other);
+            resp.pin_configured = pin_configured;
+            if vault.is_some() {
+                *last_activity = Instant::now();
+            }
+            if mutated
+                && let (Some(v), Some(mp)) = (vault.as_ref(), master_password.as_ref())
+            {
+                let opts = v.save_options.unwrap_or_default();
+                if let Err(err) = save_vault_file(vault_path, v, mp, opts) {
+                    return SecretResponse::err(format!("failed saving KDBX vault: {err}"));
+                }
+                let _ = LockState::mark_unlocked(state_dir, &v.name, v.active_count());
+                *last_lock_seq = LockState::load_from_dir(state_dir).lock_seq;
+            }
+            resp
+        }
+    }
+}
+
 /// Sends a single [`SecretRequest`] to a running Secret Store socket and reads the reply.
 pub fn send_secret_request(
     socket_path: &Path,
@@ -803,5 +1154,137 @@ mod tests {
         );
         assert!(!resp.ok && !resp.unlocked && !mutated);
         assert!(resp.error.unwrap_or_default().contains("locked"));
+    }
+
+    #[test]
+    fn persistent_daemon_supports_pin_unlock_per_app_approval_and_relock_in_place() {
+        let dir = std::env::temp_dir().join(format!(
+            "renku_pw_persist_daemon_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vault_path = dir.join("Personal.kdbx");
+        let state_dir = dir.join("state");
+        let sock_path = dir.join("passwords-secrets.sock");
+        let master = SecretString::new("strong-master-2026");
+        let vault = Vault::new("Personal");
+        save_vault_file(&vault_path, &vault, &master, KdbxSaveOptions::fast_for_tests()).unwrap();
+        crate::pin::save_quick_pin(
+            &state_dir,
+            "Personal",
+            "654321",
+            &master,
+            crate::pin::PinWrapParams::fast_for_tests(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let sock_bg = sock_path.clone();
+        let vp_bg = vault_path.clone();
+        let sd_bg = state_dir.clone();
+        let handle = thread::spawn(move || {
+            run_persistent_secret_daemon(&sock_bg, &vp_bg, &sd_bg, true, stop_bg).unwrap();
+        });
+        for _ in 0..80 {
+            if sock_path.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        // 1. Starts locked with pin_configured = true
+        let st = send_secret_request(&sock_path, &SecretRequest::Status).unwrap();
+        assert!(st.ok && !st.unlocked && st.pin_configured);
+
+        // 2. Unlock via 6-digit Quick PIN
+        let un = send_secret_request(
+            &sock_path,
+            &SecretRequest::UnlockPin {
+                pin: SecretString::new("654321"),
+            },
+        )
+        .unwrap();
+        assert!(un.ok && un.unlocked);
+
+        // 3. Unapproved app gets approval_required = true
+        let blocked = send_secret_request(
+            &sock_path,
+            &SecretRequest::Get {
+                app: "RenkuCalendar".to_string(),
+                key: "icloud/primary".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(!blocked.ok && blocked.approval_required);
+
+        // 4. Approve RenkuCalendar -> can set & get its own namespace, while OtherApp stays blocked
+        let app_ok = send_secret_request(
+            &sock_path,
+            &SecretRequest::ApproveApp {
+                app: "RenkuCalendar".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(app_ok.ok);
+
+        let set_r = send_secret_request(
+            &sock_path,
+            &SecretRequest::Set {
+                app: "RenkuCalendar".to_string(),
+                key: "icloud/primary".to_string(),
+                title: "Calendar — iCloud".to_string(),
+                username: "alex@icloud.com".to_string(),
+                url: "https://caldav.icloud.com/".to_string(),
+                secret: SecretString::new("aaaa-bbbb-cccc-dddd"),
+                secondary_secret: SecretString::default(),
+                metadata: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        assert!(set_r.ok);
+
+        let other_blocked = send_secret_request(
+            &sock_path,
+            &SecretRequest::Get {
+                app: "OtherApp".to_string(),
+                key: "icloud/primary".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(!other_blocked.ok && other_blocked.approval_required);
+
+        // 5. Lock via LockState::request_lock -> daemon stays alive in locked state!
+        LockState::request_lock(&state_dir).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        let st_locked = send_secret_request(&sock_path, &SecretRequest::Status).unwrap();
+        assert!(st_locked.ok && !st_locked.unlocked);
+
+        // 6. Re-unlock via PIN and read secret back seamlessly
+        assert!(
+            send_secret_request(
+                &sock_path,
+                &SecretRequest::UnlockPin {
+                    pin: SecretString::new("654321"),
+                },
+            )
+            .unwrap()
+            .unlocked
+        );
+        let got = send_secret_request(
+            &sock_path,
+            &SecretRequest::Get {
+                app: "RenkuCalendar".to_string(),
+                key: "icloud/primary".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(got.ok && got.found && got.secret.expose() == "aaaa-bbbb-cccc-dddd");
+
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
