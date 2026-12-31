@@ -457,7 +457,10 @@ pub fn now_unix_secs() -> u64 {
 pub fn default_config_dir() -> PathBuf {
     #[cfg(target_os = "haiku")]
     {
-        PathBuf::from("/boot/home/config/settings/RenkuPasswords")
+        crate::fs_util::haiku_user_home_dir()
+            .join("config")
+            .join("settings")
+            .join("RenkuPasswords")
     }
     #[cfg(not(target_os = "haiku"))]
     {

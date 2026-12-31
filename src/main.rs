@@ -11,6 +11,7 @@ use renku_passwords::ui::{PasswordsLaunchConfig, PasswordsView};
 use renku_passwords::unlock_prompt::{UnlockPromptConfig, UnlockPromptView};
 use renku_passwords_core::i18n::Catalog;
 use renku_passwords_core::model::APP_SIGNATURE;
+use renku_passwords_core::secret_store::is_valid_app_name;
 use std::cell::Cell;
 use std::path::{Component, PathBuf};
 use std::process::ExitCode;
@@ -62,6 +63,10 @@ fn main() -> ExitCode {
                     eprintln!("[ERROR] missing value for --for-app");
                     return ExitCode::FAILURE;
                 };
+                if !is_valid_app_name(v) {
+                    eprintln!("[ERROR] invalid --for-app identifier (expected ASCII [A-Za-z0-9._-])");
+                    return ExitCode::FAILURE;
+                }
                 for_app = Some(v.clone());
                 i += 1;
             }

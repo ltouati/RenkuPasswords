@@ -20,7 +20,8 @@ use renku_passwords_core::i18n::Catalog;
 use renku_passwords_core::pin::quick_pin_status;
 use renku_passwords_core::secret::SecretString;
 use renku_passwords_core::secret_store::{
-    SecretRequest, default_secret_socket_path, send_secret_request,
+    AppPermissions, SecretRequest, default_secret_socket_path, is_valid_app_name,
+    send_secret_request,
 };
 use renku_passwords_core::state::default_state_dir;
 use std::cell::Cell;
@@ -198,24 +199,17 @@ impl UnlockPromptView {
         }
 
         if let Some(ref app) = self.for_app {
-            match send_secret_request(
-                &self.socket_path,
-                &SecretRequest::ApproveApp { app: app.clone() },
-            ) {
-                Ok(resp) if resp.ok => {}
-                Ok(resp) => {
-                    self.error_msg = Some(
-                        resp.error
-                            .unwrap_or_else(|| "App approval failed.".to_string()),
-                    );
-                    cx.notify();
-                    return;
-                }
-                Err(err) => {
-                    self.error_msg = Some(err);
-                    cx.notify();
-                    return;
-                }
+            if !is_valid_app_name(app) {
+                self.error_msg = Some("Invalid application identifier.".to_string());
+                cx.notify();
+                return;
+            }
+            let mut perms = AppPermissions::load_from_dir(&self.state_dir);
+            perms.grant(app);
+            if let Err(err) = perms.save_to_dir(&self.state_dir) {
+                self.error_msg = Some(err);
+                cx.notify();
+                return;
             }
         }
 

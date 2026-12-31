@@ -18,11 +18,18 @@
 //! - When the vault is locked (or `LockState::request_lock` increments `lock_seq`), requests are
 //!   rejected immediately and all in-memory secrets are zeroized.
 
-use crate::fs_util::{atomic_write_file, ensure_private_dir, read_regular_text_bounded};
+#[cfg(target_os = "haiku")]
+use crate::fs_util::haiku_user_home_dir;
+use crate::fs_util::{
+    atomic_write_file, ensure_private_dir, read_private_text_bounded,
+    secure_wipe_and_remove_file, verify_owned_private_socket,
+};
+#[cfg(not(target_os = "haiku"))]
+use crate::fs_util::current_effective_uid;
 use crate::kdbx4::{KdbxSaveOptions, load_vault_file, save_vault_file};
 use crate::model::{EntryKind, Vault, VaultEntry, now_unix_secs};
 use crate::pin::{quick_pin_status, verify_and_unwrap_pin};
-use crate::secret::SecretString;
+use crate::secret::{SecretString, constant_time_eq_bytes, fill_random};
 use crate::state::{LockState, PasswordSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -35,14 +42,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
 
 pub const APP_GROUP_NAME: &str = "RenkuOS Apps";
 const KEY_MARKER_PREFIX: &str = "renku-secret-key: ";
 const APP_PERMISSIONS_FILE: &str = "app_permissions.json";
 const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+const MAX_TOKEN_FILE_BYTES: usize = 256;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_UNLOCK_BACKOFF_SECS: u64 = 30;
 
 /// Per-app "Always Allow" namespace grant stored in `<settings_dir>/app_permissions.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -62,7 +72,7 @@ pub struct AppPermissions {
 impl AppPermissions {
     pub fn load_from_dir(state_dir: &Path) -> Self {
         let path = state_dir.join(APP_PERMISSIONS_FILE);
-        read_regular_text_bounded(&path, MAX_IPC_LINE_BYTES)
+        read_private_text_bounded(&path, MAX_IPC_LINE_BYTES)
             .ok()
             .and_then(|s| serde_json::from_str::<Self>(&s).ok())
             .unwrap_or(Self {
@@ -97,7 +107,7 @@ impl AppPermissions {
     }
 }
 
-/// Returns the default Unix socket path for the RenkuPasswords System Secret Store.
+/// Returns the default per-user Unix socket path for the RenkuPasswords System Secret Store.
 pub fn default_secret_socket_path() -> PathBuf {
     if let Ok(over) = std::env::var("RENKU_PASSWORDS_SOCKET")
         && !over.trim().is_empty()
@@ -106,7 +116,12 @@ pub fn default_secret_socket_path() -> PathBuf {
     }
     #[cfg(target_os = "haiku")]
     {
-        PathBuf::from("/boot/home/config/var/run/renku/passwords-secrets.sock")
+        haiku_user_home_dir()
+            .join("config")
+            .join("var")
+            .join("run")
+            .join("renku")
+            .join("passwords-secrets.sock")
     }
     #[cfg(not(target_os = "haiku"))]
     {
@@ -117,10 +132,18 @@ pub fn default_secret_socket_path() -> PathBuf {
                 .join("renku")
                 .join("passwords-secrets.sock");
         }
+        let uid = current_effective_uid().unwrap_or(0);
         std::env::temp_dir()
-            .join("renku-passwords-run")
+            .join(format!("renku-passwords-run-{uid}"))
             .join("passwords-secrets.sock")
     }
+}
+
+/// Companion `0o600` per-session 256-bit capability token file stored alongside `socket_path`.
+pub fn socket_token_path(socket_path: &Path) -> PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".token");
+    PathBuf::from(os)
 }
 
 mod secret_serde {
@@ -152,9 +175,6 @@ pub enum SecretRequest {
         pin: SecretString,
     },
     Lock,
-    ApproveApp {
-        app: String,
-    },
     Get {
         app: String,
         key: String,
@@ -191,7 +211,6 @@ impl fmt::Debug for SecretRequest {
             Self::Unlock { .. } => f.write_str("Unlock([REDACTED])"),
             Self::UnlockPin { .. } => f.write_str("UnlockPin([REDACTED])"),
             Self::Lock => f.write_str("Lock"),
-            Self::ApproveApp { app } => f.debug_struct("ApproveApp").field("app", app).finish(),
             Self::Get { app, key } => f.debug_struct("Get").field("app", app).field("key", key).finish(),
             Self::Set { app, key, title, .. } => f
                 .debug_struct("Set")
@@ -298,12 +317,27 @@ impl SecretResponse {
     }
 }
 
+/// Validates an application namespace identifier (strict ASCII, no whitespace, slashes, or control chars).
+pub fn is_valid_app_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn is_valid_ident(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@')
         })
+}
+
+/// Returns a lightweight `(modified_time, byte_len)` stamp for detecting external KDBX edits.
+pub fn kdbx_file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
 }
 
 fn format_secret_tag(app: &str, key: &str) -> String {
@@ -368,8 +402,7 @@ pub fn handle_vault_secret_request(
         }
         SecretRequest::Unlock { .. }
         | SecretRequest::UnlockPin { .. }
-        | SecretRequest::Lock
-        | SecretRequest::ApproveApp { .. } => (
+        | SecretRequest::Lock => (
             SecretResponse::err("operation only supported by persistent daemon"),
             false,
         ),
@@ -551,7 +584,27 @@ pub fn handle_vault_secret_request(
     }
 }
 
-fn bind_private_unix_listener(socket_path: &Path) -> Result<UnixListener, String> {
+/// Authenticated flat JSON envelope carrying a per-daemon 256-bit capability token.
+#[derive(Clone, Serialize, Deserialize)]
+struct WireEnvelope {
+    #[serde(default, with = "secret_serde")]
+    auth_token: SecretString,
+    #[serde(flatten)]
+    req: SecretRequest,
+}
+
+fn generate_session_token() -> Result<SecretString, String> {
+    let mut raw = Zeroizing::new([0u8; 32]);
+    fill_random(&mut *raw)?;
+    let mut hex = Zeroizing::new(String::with_capacity(64));
+    for b in raw.iter() {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(SecretString::from_zeroizing(hex))
+}
+
+fn bind_private_unix_listener(socket_path: &Path) -> Result<(UnixListener, SecretString), String> {
     if let Some(parent) = socket_path.parent() {
         ensure_private_dir(parent)?;
     }
@@ -565,16 +618,40 @@ fn bind_private_unix_listener(socket_path: &Path) -> Result<UnixListener, String
             ));
         }
     }
-    let listener = UnixListener::bind(socket_path)
-        .map_err(|e| format!("failed binding secret socket {}: {e}", socket_path.display()))?;
-    let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("set_nonblocking failed: {e}"))?;
-    Ok(listener)
+    let token = generate_session_token()?;
+    let tok_path = socket_token_path(socket_path);
+    atomic_write_file(&tok_path, token.expose().as_bytes(), 0o600, true)?;
+
+    let listener = UnixListener::bind(socket_path).map_err(|e| {
+        secure_wipe_and_remove_file(&tok_path, MAX_TOKEN_FILE_BYTES);
+        format!("failed binding secret socket {}: {e}", socket_path.display())
+    })?;
+    if let Err(e) = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_file(socket_path);
+        secure_wipe_and_remove_file(&tok_path, MAX_TOKEN_FILE_BYTES);
+        return Err(format!("failed setting 0600 on {}: {e}", socket_path.display()));
+    }
+    listener.set_nonblocking(true).map_err(|e| {
+        let _ = std::fs::remove_file(socket_path);
+        secure_wipe_and_remove_file(&tok_path, MAX_TOKEN_FILE_BYTES);
+        format!("set_nonblocking failed: {e}")
+    })?;
+    Ok((listener, token))
 }
 
-fn read_request_line(stream: &UnixStream) -> Result<SecretRequest, String> {
+fn cleanup_socket_and_token(socket_path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(socket_path)
+        && meta.file_type().is_socket()
+    {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    secure_wipe_and_remove_file(&socket_token_path(socket_path), MAX_TOKEN_FILE_BYTES);
+}
+
+fn read_authenticated_request_line(
+    stream: &UnixStream,
+    expected_token: &SecretString,
+) -> Result<SecretRequest, String> {
     let mut reader = BufReader::new(stream);
     let mut raw = Zeroizing::new(Vec::new());
     let n = reader
@@ -588,7 +665,17 @@ fn read_request_line(stream: &UnixStream) -> Result<SecretRequest, String> {
     if raw.len() > MAX_IPC_LINE_BYTES {
         return Err("IPC request exceeds 64 KiB limit".to_string());
     }
-    serde_json::from_slice(&raw).map_err(|e| format!("invalid IPC request JSON: {e}"))
+    let env: WireEnvelope =
+        serde_json::from_slice(&raw).map_err(|e| format!("invalid IPC request JSON: {e}"))?;
+    if env.auth_token.is_empty()
+        || !constant_time_eq_bytes(
+            env.auth_token.expose().as_bytes(),
+            expected_token.expose().as_bytes(),
+        )
+    {
+        return Err("unauthorized IPC client".to_string());
+    }
+    Ok(env.req)
 }
 
 fn write_response_line(stream: &mut UnixStream, resp: &SecretResponse) {
@@ -610,19 +697,20 @@ pub struct SecretStoreBridge {
 impl SecretStoreBridge {
     /// Spawns a background Unix-socket listener forwarding requests over an `mpsc` channel.
     pub fn start(socket_path: PathBuf) -> Result<Self, String> {
-        let listener = bind_private_unix_listener(&socket_path)?;
+        let (listener, session_token) = bind_private_unix_listener(&socket_path)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let (tx, rx) = mpsc::channel::<(SecretRequest, Sender<SecretResponse>)>();
 
         let handle = thread::spawn(move || {
+            let mut token = session_token;
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
                         let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
-                        let resp = match read_request_line(&stream) {
+                        let resp = match read_authenticated_request_line(&stream, &token) {
                             Ok(req) => {
                                 let (rtx, rrx) = mpsc::channel();
                                 if tx.send((req, rtx)).is_ok() {
@@ -643,6 +731,7 @@ impl SecretStoreBridge {
                     Err(_) => break,
                 }
             }
+            token.clear();
         });
 
         Ok(Self {
@@ -664,11 +753,7 @@ impl Drop for SecretStoreBridge {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        if let Ok(meta) = std::fs::symlink_metadata(&self.socket_path)
-            && meta.file_type().is_socket()
-        {
-            let _ = std::fs::remove_file(&self.socket_path);
-        }
+        cleanup_socket_and_token(&self.socket_path);
     }
 }
 
@@ -682,7 +767,7 @@ pub fn run_secret_daemon(
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let mut vault = load_vault_file(vault_path, &master_password)?;
-    let listener = bind_private_unix_listener(socket_path)?;
+    let (listener, mut session_token) = bind_private_unix_listener(socket_path)?;
 
     let baseline_lock_seq = if let Some(dir) = state_dir {
         let _ = LockState::mark_unlocked(dir, &vault.name, vault.active_count());
@@ -703,7 +788,7 @@ pub fn run_secret_daemon(
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
-                let resp = match read_request_line(&stream) {
+                let resp = match read_authenticated_request_line(&stream, &session_token) {
                     Ok(req) => {
                         let vname = vault.name.clone();
                         let (mut resp, mutated) =
@@ -737,20 +822,18 @@ pub fn run_secret_daemon(
 
     vault.zeroize_all();
     master_password.clear();
-    if let Ok(meta) = std::fs::symlink_metadata(socket_path)
-        && meta.file_type().is_socket()
-    {
-        let _ = std::fs::remove_file(socket_path);
-    }
+    session_token.clear();
+    cleanup_socket_and_token(socket_path);
     Ok(())
 }
 
 /// Runs the always-on background System Secret Store daemon (`renku-passwords secret-daemon --persistent`).
 ///
 /// Starts in the **Locked** state (zero secrets in RAM), stays alive across lock/unlock cycles,
-/// supports Master Password and 6-digit Quick PIN unlock, enforces per-app "Always Allow" namespace
-/// isolation (`app_permissions.json`), and automatically zeroizes RAM on idle timeout or
-/// `LockState::request_lock`.
+/// requires a per-session 256-bit capability token (`<socket>.token`, `0o600`), enforces
+/// exponential backoff on repeated failed unlocks, supports Master Password and 6-digit Quick PIN
+/// unlock, enforces per-app "Always Allow" namespace isolation (`app_permissions.json`), and
+/// automatically zeroizes RAM on idle timeout or `LockState::request_lock`.
 pub fn run_persistent_secret_daemon(
     socket_path: &Path,
     vault_path: &Path,
@@ -758,11 +841,15 @@ pub fn run_persistent_secret_daemon(
     enforce_app_approval: bool,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let listener = bind_private_unix_listener(socket_path)?;
+    let (listener, mut session_token) = bind_private_unix_listener(socket_path)?;
     let mut vault: Option<Vault> = None;
     let mut master_password: Option<SecretString> = None;
+    let mut vault_stamp: Option<(SystemTime, u64)> = None;
     let mut last_activity = Instant::now();
+    let mut last_housekeeping = Instant::now();
     let mut last_lock_seq = LockState::load_from_dir(state_dir).lock_seq;
+    let mut unlock_failures: u32 = 0;
+    let mut unlock_backoff_until: Option<Instant> = None;
     let default_vault_name = vault_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -770,26 +857,33 @@ pub fn run_persistent_secret_daemon(
         .to_string();
 
     while !stop.load(Ordering::Acquire) {
-        let cur_lock = LockState::load_from_dir(state_dir);
-        if cur_lock.lock_seq != last_lock_seq {
-            last_lock_seq = cur_lock.lock_seq;
-            zeroize_daemon_session(&mut vault, &mut master_password);
-        }
-        if vault.is_some() {
-            let mins = PasswordSettings::load_from_dir(state_dir).auto_lock_minutes;
-            if last_activity.elapsed() >= Duration::from_secs(u64::from(mins) * 60) {
-                zeroize_daemon_session(&mut vault, &mut master_password);
-                let _ = LockState::request_lock(state_dir);
-                last_lock_seq = LockState::load_from_dir(state_dir).lock_seq;
-            }
+        if last_housekeeping.elapsed() >= HOUSEKEEPING_INTERVAL {
+            last_housekeeping = Instant::now();
+            sync_daemon_lock_and_idle(
+                state_dir,
+                &mut vault,
+                &mut master_password,
+                &mut vault_stamp,
+                last_activity,
+                &mut last_lock_seq,
+            );
         }
 
         match listener.accept() {
             Ok((mut stream, _)) => {
+                // Honor any pending external quick-lock or idle timeout immediately before serving IPC.
+                sync_daemon_lock_and_idle(
+                    state_dir,
+                    &mut vault,
+                    &mut master_password,
+                    &mut vault_stamp,
+                    last_activity,
+                    &mut last_lock_seq,
+                );
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
-                let resp = match read_request_line(&stream) {
+                let resp = match read_authenticated_request_line(&stream, &session_token) {
                     Ok(req) => handle_persistent_daemon_request(
                         req,
                         vault_path,
@@ -798,8 +892,11 @@ pub fn run_persistent_secret_daemon(
                         enforce_app_approval,
                         &mut vault,
                         &mut master_password,
+                        &mut vault_stamp,
                         &mut last_activity,
                         &mut last_lock_seq,
+                        &mut unlock_failures,
+                        &mut unlock_backoff_until,
                     ),
                     Err(err) => SecretResponse::err(err),
                 };
@@ -812,21 +909,80 @@ pub fn run_persistent_secret_daemon(
         }
     }
 
-    zeroize_daemon_session(&mut vault, &mut master_password);
-    if let Ok(meta) = std::fs::symlink_metadata(socket_path)
-        && meta.file_type().is_socket()
-    {
-        let _ = std::fs::remove_file(socket_path);
-    }
+    zeroize_daemon_session(&mut vault, &mut master_password, &mut vault_stamp);
+    session_token.clear();
+    cleanup_socket_and_token(socket_path);
     Ok(())
 }
 
-fn zeroize_daemon_session(vault: &mut Option<Vault>, master_password: &mut Option<SecretString>) {
+fn zeroize_daemon_session(
+    vault: &mut Option<Vault>,
+    master_password: &mut Option<SecretString>,
+    vault_stamp: &mut Option<(SystemTime, u64)>,
+) {
     if let Some(mut v) = vault.take() {
         v.zeroize_all();
     }
     if let Some(mut mp) = master_password.take() {
         mp.clear();
+    }
+    *vault_stamp = None;
+}
+
+fn sync_daemon_lock_and_idle(
+    state_dir: &Path,
+    vault: &mut Option<Vault>,
+    master_password: &mut Option<SecretString>,
+    vault_stamp: &mut Option<(SystemTime, u64)>,
+    last_activity: Instant,
+    last_lock_seq: &mut u64,
+) {
+    let cur_lock = LockState::load_from_dir(state_dir);
+    if cur_lock.lock_seq != *last_lock_seq {
+        *last_lock_seq = cur_lock.lock_seq;
+        zeroize_daemon_session(vault, master_password, vault_stamp);
+    }
+    if vault.is_some() {
+        let mins = PasswordSettings::load_from_dir(state_dir).auto_lock_minutes;
+        if last_activity.elapsed() >= Duration::from_secs(u64::from(mins) * 60) {
+            zeroize_daemon_session(vault, master_password, vault_stamp);
+            let _ = LockState::request_lock(state_dir);
+            *last_lock_seq = LockState::load_from_dir(state_dir).lock_seq;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unlock_daemon_with_password(
+    vault_path: &Path,
+    state_dir: &Path,
+    password: SecretString,
+    pin_configured: bool,
+    vault: &mut Option<Vault>,
+    master_password: &mut Option<SecretString>,
+    vault_stamp: &mut Option<(SystemTime, u64)>,
+    last_activity: &mut Instant,
+    last_lock_seq: &mut u64,
+) -> SecretResponse {
+    match load_vault_file(vault_path, &password) {
+        Ok(v) => {
+            let vname = v.name.clone();
+            let _ = LockState::mark_unlocked(state_dir, &vname, v.active_count());
+            *last_lock_seq = LockState::load_from_dir(state_dir).lock_seq;
+            zeroize_daemon_session(vault, master_password, vault_stamp);
+            *vault = Some(v);
+            *master_password = Some(password);
+            *vault_stamp = kdbx_file_stamp(vault_path);
+            *last_activity = Instant::now();
+            SecretResponse {
+                ok: true,
+                unlocked: true,
+                pin_configured,
+                vault: vname,
+                ..SecretResponse::default()
+            }
+        }
+        Err(err) => SecretResponse::err(err),
     }
 }
 
@@ -840,6 +996,29 @@ fn req_app_name(req: &SecretRequest) -> Option<&str> {
     }
 }
 
+fn check_unlock_backoff(unlock_backoff_until: &Option<Instant>) -> Option<SecretResponse> {
+    let until = (*unlock_backoff_until)?;
+    let now = Instant::now();
+    if now < until {
+        let secs = until.saturating_duration_since(now).as_secs().max(1);
+        return Some(SecretResponse::err(format!(
+            "Too many failed unlock attempts. Try again in {secs}s."
+        )));
+    }
+    None
+}
+
+fn record_unlock_failure(unlock_failures: &mut u32, unlock_backoff_until: &mut Option<Instant>) {
+    *unlock_failures = unlock_failures.saturating_add(1);
+    // Allow 1 typo without delay; starting on the 2nd consecutive failure apply exponential backoff
+    // (1s, 2s, 4s, 8s, 16s, capped at 30s) to throttle online brute-force attempts.
+    if *unlock_failures >= 2 {
+        let shift = unlock_failures.saturating_sub(2).min(5);
+        let delay = (1u64 << shift).min(MAX_UNLOCK_BACKOFF_SECS);
+        *unlock_backoff_until = Some(Instant::now() + Duration::from_secs(delay));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_persistent_daemon_request(
     req: SecretRequest,
@@ -849,26 +1028,25 @@ fn handle_persistent_daemon_request(
     enforce_app_approval: bool,
     vault: &mut Option<Vault>,
     master_password: &mut Option<SecretString>,
+    vault_stamp: &mut Option<(SystemTime, u64)>,
     last_activity: &mut Instant,
     last_lock_seq: &mut u64,
+    unlock_failures: &mut u32,
+    unlock_backoff_until: &mut Option<Instant>,
 ) -> SecretResponse {
     let pin_configured = quick_pin_status(state_dir).configured;
     match req {
-        SecretRequest::Status => {
-            let mut resp = SecretResponse {
-                ok: true,
-                unlocked: vault.is_some(),
-                pin_configured,
-                vault: vault
-                    .as_ref()
-                    .map_or_else(|| default_vault_name.to_string(), |v| v.name.clone()),
-                ..SecretResponse::default()
-            };
-            resp.pin_configured = pin_configured;
-            resp
-        }
+        SecretRequest::Status => SecretResponse {
+            ok: true,
+            unlocked: vault.is_some(),
+            pin_configured,
+            vault: vault
+                .as_ref()
+                .map_or_else(|| default_vault_name.to_string(), |v| v.name.clone()),
+            ..SecretResponse::default()
+        },
         SecretRequest::Lock => {
-            zeroize_daemon_session(vault, master_password);
+            zeroize_daemon_session(vault, master_password, vault_stamp);
             let _ = LockState::request_lock(state_dir);
             *last_lock_seq = LockState::load_from_dir(state_dir).lock_seq;
             SecretResponse {
@@ -880,83 +1058,67 @@ fn handle_persistent_daemon_request(
             }
         }
         SecretRequest::Unlock { password } => {
-            match load_vault_file(vault_path, &password) {
-                Ok(v) => {
-                    let vname = v.name.clone();
-                    let _ = LockState::mark_unlocked(state_dir, &vname, v.active_count());
-                    *last_lock_seq = LockState::load_from_dir(state_dir).lock_seq;
-                    zeroize_daemon_session(vault, master_password);
-                    *vault = Some(v);
-                    *master_password = Some(password);
-                    *last_activity = Instant::now();
-                    SecretResponse {
-                        ok: true,
-                        unlocked: true,
-                        pin_configured,
-                        vault: vname,
-                        ..SecretResponse::default()
-                    }
-                }
-                Err(err) => SecretResponse::err(err),
+            if let Some(backoff_resp) = check_unlock_backoff(unlock_backoff_until) {
+                return backoff_resp;
             }
+            let resp = unlock_daemon_with_password(
+                vault_path,
+                state_dir,
+                password,
+                pin_configured,
+                vault,
+                master_password,
+                vault_stamp,
+                last_activity,
+                last_lock_seq,
+            );
+            if resp.ok && resp.unlocked {
+                *unlock_failures = 0;
+                *unlock_backoff_until = None;
+            } else {
+                record_unlock_failure(unlock_failures, unlock_backoff_until);
+            }
+            resp
         }
         SecretRequest::UnlockPin { pin } => {
-            let unwrapped = match verify_and_unwrap_pin(state_dir, pin.expose()) {
+            if let Some(backoff_resp) = check_unlock_backoff(unlock_backoff_until) {
+                return backoff_resp;
+            }
+            let unwrapped = match verify_and_unwrap_pin(
+                state_dir,
+                pin.expose(),
+                Some(default_vault_name),
+            ) {
                 Ok(pw) => pw,
                 Err(err) => {
+                    record_unlock_failure(unlock_failures, unlock_backoff_until);
                     let mut resp = SecretResponse::err(err);
                     resp.pin_configured = quick_pin_status(state_dir).configured;
                     return resp;
                 }
             };
-            match load_vault_file(vault_path, &unwrapped) {
-                Ok(v) => {
-                    let vname = v.name.clone();
-                    let _ = LockState::mark_unlocked(state_dir, &vname, v.active_count());
-                    *last_lock_seq = LockState::load_from_dir(state_dir).lock_seq;
-                    zeroize_daemon_session(vault, master_password);
-                    *vault = Some(v);
-                    *master_password = Some(unwrapped);
-                    *last_activity = Instant::now();
-                    SecretResponse {
-                        ok: true,
-                        unlocked: true,
-                        pin_configured: true,
-                        vault: vname,
-                        ..SecretResponse::default()
-                    }
-                }
-                Err(err) => SecretResponse::err(err),
+            let resp = unlock_daemon_with_password(
+                vault_path,
+                state_dir,
+                unwrapped,
+                true,
+                vault,
+                master_password,
+                vault_stamp,
+                last_activity,
+                last_lock_seq,
+            );
+            if resp.ok && resp.unlocked {
+                *unlock_failures = 0;
+                *unlock_backoff_until = None;
+            } else {
+                record_unlock_failure(unlock_failures, unlock_backoff_until);
             }
-        }
-        SecretRequest::ApproveApp { app } => {
-            if !is_valid_ident(&app) {
-                return SecretResponse::err("invalid app identifier");
-            }
-            if vault.is_none() {
-                let mut resp = SecretResponse::locked(default_vault_name);
-                resp.pin_configured = pin_configured;
-                return resp;
-            }
-            let mut perms = AppPermissions::load_from_dir(state_dir);
-            perms.grant(&app);
-            if let Err(err) = perms.save_to_dir(state_dir) {
-                return SecretResponse::err(err);
-            }
-            *last_activity = Instant::now();
-            SecretResponse {
-                ok: true,
-                unlocked: true,
-                pin_configured,
-                vault: vault
-                    .as_ref()
-                    .map_or_else(|| default_vault_name.to_string(), |v| v.name.clone()),
-                ..SecretResponse::default()
-            }
+            resp
         }
         other => {
             if let Some(app_name) = req_app_name(&other) {
-                if !is_valid_ident(app_name) {
+                if !is_valid_app_name(app_name) {
                     return SecretResponse::err("invalid secret app identifier");
                 }
                 if vault.is_none() {
@@ -976,6 +1138,19 @@ fn handle_persistent_daemon_request(
                     }
                 }
             }
+            // Reload from disk if another process (e.g. Passwords GUI) updated the KDBX 4 file
+            // so we never serve stale reads or overwrite newly saved user entries.
+            if let Some(mp) = master_password.as_ref() {
+                let disk_stamp = kdbx_file_stamp(vault_path);
+                if disk_stamp.is_some() && disk_stamp != *vault_stamp
+                    && let Ok(fresh) = load_vault_file(vault_path, mp)
+                {
+                    if let Some(mut old) = vault.replace(fresh) {
+                        old.zeroize_all();
+                    }
+                    *vault_stamp = disk_stamp;
+                }
+            }
             let vname = vault
                 .as_ref()
                 .map_or_else(|| default_vault_name.to_string(), |v| v.name.clone());
@@ -991,6 +1166,7 @@ fn handle_persistent_daemon_request(
                 if let Err(err) = save_vault_file(vault_path, v, mp, opts) {
                     return SecretResponse::err(format!("failed saving KDBX vault: {err}"));
                 }
+                *vault_stamp = kdbx_file_stamp(vault_path);
                 let _ = LockState::mark_unlocked(state_dir, &v.name, v.active_count());
                 *last_lock_seq = LockState::load_from_dir(state_dir).lock_seq;
             }
@@ -999,17 +1175,29 @@ fn handle_persistent_daemon_request(
     }
 }
 
-/// Sends a single [`SecretRequest`] to a running Secret Store socket and reads the reply.
+/// Sends a single [`SecretRequest`] to a running Secret Store socket after verifying
+/// multi-user socket/directory ownership + `0o600`/`0o700` permissions and attaching
+/// the owner-only per-daemon 256-bit capability token (`<socket>.token`).
 pub fn send_secret_request(
     socket_path: &Path,
     req: &SecretRequest,
 ) -> Result<SecretResponse, String> {
+    verify_owned_private_socket(socket_path)?;
+    let tok_raw = Zeroizing::new(read_private_text_bounded(
+        &socket_token_path(socket_path),
+        MAX_TOKEN_FILE_BYTES,
+    )?);
+    let auth_token = SecretString::from_zeroizing(Zeroizing::new(tok_raw.trim().to_string()));
     let mut stream = UnixStream::connect(socket_path)
         .map_err(|e| format!("failed connecting to {}: {e}", socket_path.display()))?;
     let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
+    let env = WireEnvelope {
+        auth_token,
+        req: req.clone(),
+    };
     let mut payload = Zeroizing::new(
-        serde_json::to_string(req).map_err(|e| format!("serialize request failed: {e}"))?,
+        serde_json::to_string(&env).map_err(|e| format!("serialize request failed: {e}"))?,
     );
     payload.push('\n');
     stream
@@ -1195,9 +1383,62 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
 
-        // 1. Starts locked with pin_configured = true
+        // 1. Starts locked with pin_configured = true; unauthenticated raw client is rejected!
+        {
+            let mut unauth = UnixStream::connect(&sock_path).unwrap();
+            unauth.write_all(b"{\"op\":\"status\"}\n").unwrap();
+            let mut br = BufReader::new(unauth);
+            let mut reply = String::new();
+            br.read_line(&mut reply).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(v["ok"].as_bool(), Some(false));
+            assert!(
+                v["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("unauthorized")
+            );
+        }
         let st = send_secret_request(&sock_path, &SecretRequest::Status).unwrap();
         assert!(st.ok && !st.unlocked && st.pin_configured);
+
+        // 1b. Two wrong unlocks trigger exponential backoff blocking a 3rd immediate attempt!
+        assert!(
+            !send_secret_request(
+                &sock_path,
+                &SecretRequest::Unlock {
+                    password: SecretString::new("wrong-1"),
+                },
+            )
+            .unwrap()
+            .ok
+        );
+        assert!(
+            !send_secret_request(
+                &sock_path,
+                &SecretRequest::Unlock {
+                    password: SecretString::new("wrong-2"),
+                },
+            )
+            .unwrap()
+            .ok
+        );
+        let throttled = send_secret_request(
+            &sock_path,
+            &SecretRequest::Unlock {
+                password: SecretString::new("wrong-3"),
+            },
+        )
+        .unwrap();
+        assert!(!throttled.ok);
+        assert!(
+            throttled
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Try again")
+        );
+        thread::sleep(Duration::from_millis(1100));
 
         // 2. Unlock via 6-digit Quick PIN
         let un = send_secret_request(
@@ -1209,7 +1450,7 @@ mod tests {
         .unwrap();
         assert!(un.ok && un.unlocked);
 
-        // 3. Unapproved app gets approval_required = true
+        // 3. Unapproved app gets approval_required = true, and raw IPC approve_app is rejected!
         let blocked = send_secret_request(
             &sock_path,
             &SecretRequest::Get {
@@ -1220,15 +1461,27 @@ mod tests {
         .unwrap();
         assert!(!blocked.ok && blocked.approval_required);
 
-        // 4. Approve RenkuCalendar -> can set & get its own namespace, while OtherApp stays blocked
-        let app_ok = send_secret_request(
-            &sock_path,
-            &SecretRequest::ApproveApp {
-                app: "RenkuCalendar".to_string(),
-            },
-        )
-        .unwrap();
-        assert!(app_ok.ok);
+        // Unauthenticated socket peer must NEVER be able to self-approve via JSON IPC
+        {
+            let mut raw_stream = UnixStream::connect(&sock_path).unwrap();
+            raw_stream
+                .write_all(b"{\"op\":\"approve_app\",\"app\":\"RenkuCalendar\"}\n")
+                .unwrap();
+            let mut br = BufReader::new(raw_stream);
+            let mut reply = String::new();
+            br.read_line(&mut reply).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(v["ok"].as_bool(), Some(false));
+        }
+        assert!(is_valid_app_name("RenkuCalendar"));
+        assert!(!is_valid_app_name("Bad\nApp"));
+        assert!(!is_valid_app_name("Bad/App"));
+        assert!(!is_valid_app_name("Bad App"));
+
+        // 4. Grant RenkuCalendar directly via AppPermissions (no unauthenticated IPC self-approval!)
+        let mut perms = AppPermissions::load_from_dir(&state_dir);
+        perms.grant("RenkuCalendar");
+        perms.save_to_dir(&state_dir).unwrap();
 
         let set_r = send_secret_request(
             &sock_path,
@@ -1245,6 +1498,42 @@ mod tests {
         )
         .unwrap();
         assert!(set_r.ok);
+
+        // 4b. Simulate external GUI edit to Personal.kdbx -> daemon must reload and preserve it on write!
+        thread::sleep(Duration::from_millis(20));
+        let mut external_v = load_vault_file(&vault_path, &master).unwrap();
+        let mut gui_entry = VaultEntry::new("GUI Added Login".to_string()).unwrap();
+        gui_entry.username = "gui@renkuos.org".to_string();
+        gui_entry.password = SecretString::new("gui-secret-99");
+        external_v.add_entry(gui_entry);
+        save_vault_file(
+            &vault_path,
+            &external_v,
+            &master,
+            KdbxSaveOptions::fast_for_tests(),
+        )
+        .unwrap();
+
+        // Daemon writes another Calendar secret -> must NOT overwrite "GUI Added Login"!
+        let set_r2 = send_secret_request(
+            &sock_path,
+            &SecretRequest::Set {
+                app: "RenkuCalendar".to_string(),
+                key: "google/tokens".to_string(),
+                title: "Calendar — Google".to_string(),
+                username: "alex@gmail.com".to_string(),
+                url: "https://www.googleapis.com/calendar/v3".to_string(),
+                secret: SecretString::new("ya29.fresh"),
+                secondary_secret: SecretString::new("1//ref"),
+                metadata: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        assert!(set_r2.ok);
+        let merged_disk = load_vault_file(&vault_path, &master).unwrap();
+        assert!(merged_disk.entries.iter().any(|e| e.title == "GUI Added Login"));
+        assert!(merged_disk.entries.iter().any(|e| e.title == "Calendar — Google"));
+        assert!(merged_disk.entries.iter().any(|e| e.title == "Calendar — iCloud"));
 
         let other_blocked = send_secret_request(
             &sock_path,

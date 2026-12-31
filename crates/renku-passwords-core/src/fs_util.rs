@@ -11,8 +11,9 @@
 use crate::secret::fill_random;
 use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Platform-correct `O_NOFOLLOW` flag verified against Haiku's
 /// `headers/posix/fcntl.h` (`0x00080000`; note `0x00020000` is `O_RSYNC` on Haiku)
@@ -29,13 +30,88 @@ pub const O_NOFOLLOW_FLAG: i32 = 0x0000_4000;
 )))]
 pub const O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
 
+static EFFECTIVE_UID: OnceLock<u32> = OnceLock::new();
+
+/// Returns the kernel-verified effective UID of the current process in 100% safe Rust
+/// (`#![forbid(unsafe_code)]`) for multi-user ownership verification.
+pub fn current_effective_uid() -> Result<u32, String> {
+    if let Some(&uid) = EFFECTIVE_UID.get() {
+        return Ok(uid);
+    }
+    if let Ok(meta) = std::fs::metadata("/proc/self") {
+        let uid = meta.uid();
+        let _ = EFFECTIVE_UID.set(uid);
+        return Ok(uid);
+    }
+    let mut rnd = [0u8; 8];
+    fill_random(&mut rnd)?;
+    let sfx: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let probe = std::env::temp_dir().join(format!(".renku-uid-probe-{sfx}"));
+    let f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe)
+        .map_err(|e| format!("failed creating UID probe file: {e}"))?;
+    let uid_res = f.metadata().map(|m| m.uid());
+    drop(f);
+    let _ = std::fs::remove_file(&probe);
+    let uid = uid_res.map_err(|e| format!("failed reading UID from probe file: {e}"))?;
+    let _ = EFFECTIVE_UID.set(uid);
+    Ok(uid)
+}
+
+/// Resolves the current user's home directory on Haiku/RenkuOS, honoring `$HOME` when set
+/// to a clean absolute path (for multi-user isolation) and falling back to `/boot/home`.
+pub fn haiku_user_home_dir() -> PathBuf {
+    if let Ok(h) = std::env::var("HOME")
+        && !h.trim().is_empty()
+    {
+        let p = PathBuf::from(h.trim());
+        if p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return p;
+        }
+    }
+    PathBuf::from("/boot/home")
+}
+
+/// Overwrites a regular (non-symlink) file with zero bytes, syncs, and removes it.
+pub fn secure_wipe_and_remove_file(path: &Path, max_bytes: usize) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
+    let len = (meta.len() as usize).min(max_bytes);
+    if len > 0
+        && let Ok(mut f) = OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NOFOLLOW_FLAG)
+            .open(path)
+    {
+        let zeros = vec![0u8; len];
+        let _ = f.write_all(&zeros);
+        let _ = f.sync_all();
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 /// Ensures `dir` exists as a real (non-symlink) directory with strict `0700`
-/// permissions owned by the current user (fails closed if `chmod 0700` fails or
-/// group/other bits remain set, e.g. on shared `/tmp`).
+/// permissions owned by the current user (fails closed if `chmod 0700` fails,
+/// another user owns `dir`, or group/other bits remain set, e.g. on shared `/tmp`).
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    let my_uid = current_effective_uid()?;
     if let Ok(meta) = std::fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(format!("refusing non-directory/symlink path {}", dir.display()));
+        }
+        if meta.uid() != my_uid {
+            return Err(format!(
+                "refusing directory {} owned by uid {} (expected uid {my_uid})",
+                dir.display(),
+                meta.uid()
+            ));
         }
     } else {
         DirBuilder::new()
@@ -58,12 +134,70 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(format!("path {} is not a private directory", dir.display()));
     }
+    if meta.uid() != my_uid {
+        return Err(format!(
+            "directory {} is owned by uid {} (expected uid {my_uid})",
+            dir.display(),
+            meta.uid()
+        ));
+    }
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
         return Err(format!(
             "directory {} has insecure permissions {:04o} (expected 0700)",
             dir.display(),
             mode
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies before connecting that `socket_path` and its parent directory are real (non-symlink),
+/// owned by the current effective UID, and strictly private (`0700` dir / `0600` socket).
+pub fn verify_owned_private_socket(socket_path: &Path) -> Result<(), String> {
+    let my_uid = current_effective_uid()?;
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("socket path has no parent: {}", socket_path.display()))?;
+    let pmeta = std::fs::symlink_metadata(parent)
+        .map_err(|e| format!("cannot stat socket parent {}: {e}", parent.display()))?;
+    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        return Err(format!("socket parent {} is not a real directory", parent.display()));
+    }
+    if pmeta.uid() != my_uid {
+        return Err(format!(
+            "refusing socket in directory owned by uid {} (expected uid {my_uid})",
+            pmeta.uid()
+        ));
+    }
+    let pmode = pmeta.permissions().mode() & 0o777;
+    if pmode & 0o077 != 0 {
+        return Err(format!(
+            "refusing socket in non-private directory {} (mode {:04o})",
+            parent.display(),
+            pmode
+        ));
+    }
+
+    let smeta = std::fs::symlink_metadata(socket_path)
+        .map_err(|e| format!("cannot stat socket {}: {e}", socket_path.display()))?;
+    if smeta.file_type().is_symlink() || !smeta.file_type().is_socket() {
+        return Err(format!("path {} is not a Unix domain socket", socket_path.display()));
+    }
+    if smeta.uid() != my_uid {
+        return Err(format!(
+            "refusing socket {} owned by uid {} (expected uid {my_uid})",
+            socket_path.display(),
+            smeta.uid()
+        ));
+    }
+    let smode = smeta.permissions().mode() & 0o777;
+    if smode & 0o077 != 0 {
+        return Err(format!(
+            "refusing socket {} with insecure permissions {:04o} (expected 0600)",
+            socket_path.display(),
+            smode
         ));
     }
     Ok(())
@@ -164,6 +298,51 @@ pub fn read_regular_text_bounded(path: &Path, max_bytes: usize) -> Result<String
     String::from_utf8(bytes).map_err(|_| format!("invalid UTF-8 in {}", path.display()))
 }
 
+/// Opens `path` with `O_NOFOLLOW`, verifies via `fstat` that it is a regular file owned by
+/// the current effective UID with zero group/other permission bits (`mode & 0o077 == 0`),
+/// and reads at most `max_bytes` UTF-8 bytes.
+pub fn read_private_text_bounded(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let my_uid = current_effective_uid()?;
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW_FLAG)
+        .open(path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("refusing non-regular file {}", path.display()));
+    }
+    if meta.uid() != my_uid {
+        return Err(format!(
+            "refusing file {} owned by uid {} (expected uid {my_uid})",
+            path.display(),
+            meta.uid()
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "refusing private file {} with insecure permissions {:04o} (expected 0600)",
+            path.display(),
+            mode
+        ));
+    }
+    let mut out = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    f.take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    if out.len() > max_bytes {
+        return Err(format!(
+            "file {} exceeds {max_bytes}-byte safety limit",
+            path.display()
+        ));
+    }
+    String::from_utf8(out).map_err(|_| format!("invalid UTF-8 in {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +377,12 @@ mod tests {
         symlink(&file, &link).unwrap();
         assert!(read_regular_file_bounded(&link, 64).is_err());
         assert!(atomic_write_file(&link, b"evil", 0o600, true).is_err());
+
+        // Multi-user private file check rejects group/world-readable files (0644)
+        assert!(read_private_text_bounded(&file, 64).is_ok());
+        std::fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+        assert!(read_private_text_bounded(&file, 64).is_err());
+        let _ = current_effective_uid().unwrap();
 
         // Shared /tmp cannot be claimed as private dir (root excluded)
         if std::fs::metadata("/tmp")

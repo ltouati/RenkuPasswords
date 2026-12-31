@@ -8,7 +8,9 @@
 //! with a strict 5-attempt lockout that wipes the PIN file on exhaustion, falling back to
 //! the full master password. The plaintext master password is never written to disk.
 
-use crate::fs_util::{atomic_write_file, read_regular_text_bounded};
+use crate::fs_util::{
+    atomic_write_file, read_private_text_bounded, secure_wipe_and_remove_file,
+};
 use crate::secret::{SecretString, fill_random};
 use argon2::{Algorithm as Argon2Algo, Argon2, Params as Argon2Params, Version as Argon2Version};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -17,7 +19,6 @@ use chacha20::cipher::{KeyIvInit, StreamCipher};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -25,7 +26,7 @@ use zeroize::Zeroizing;
 pub const DEFAULT_MAX_PIN_ATTEMPTS: u8 = 5;
 const QUICK_PIN_FILE: &str = "quick_pin.json";
 const MAX_PIN_FILE_BYTES: usize = 16 * 1024;
-const MAC_DOMAIN: &[u8] = b"renku-quick-pin-v1\0";
+const MAC_DOMAIN: &[u8] = b"renku-quick-pin-v2\0";
 
 type HmacSha256 = Hmac<Sha256>;
 type Key32 = Zeroizing<[u8; 32]>;
@@ -122,17 +123,28 @@ fn derive_pin_keys(
     Ok((enc_key, mac_key))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_record_mac(
     mac_key: &[u8; 32],
+    version: u32,
     vault_name: &str,
+    max_attempts: u8,
+    argon2_mem_kib: u32,
+    argon2_iters: u32,
+    argon2_lanes: u32,
     salt: &[u8],
     nonce: &[u8],
     ciphertext: &[u8],
 ) -> Result<[u8; 32], String> {
     let mut mac = HmacSha256::new_from_slice(mac_key).map_err(|_| "HMAC init failed".to_string())?;
     mac.update(MAC_DOMAIN);
+    mac.update(&version.to_le_bytes());
+    mac.update(&[max_attempts]);
+    mac.update(&argon2_mem_kib.to_le_bytes());
+    mac.update(&argon2_iters.to_le_bytes());
+    mac.update(&argon2_lanes.to_le_bytes());
+    mac.update(&(vault_name.len() as u32).to_le_bytes());
     mac.update(vault_name.as_bytes());
-    mac.update(&[0u8]);
     mac.update(salt);
     mac.update(nonce);
     mac.update(ciphertext);
@@ -152,7 +164,7 @@ fn load_record(path: &Path) -> Result<Option<QuickPinRecord>, String> {
     if !path.exists() {
         return Ok(None);
     }
-    let raw = read_regular_text_bounded(path, MAX_PIN_FILE_BYTES)?;
+    let raw = read_private_text_bounded(path, MAX_PIN_FILE_BYTES)?;
     let rec: QuickPinRecord =
         serde_json::from_str(&raw).map_err(|e| format!("corrupt quick_pin.json: {e}"))?;
     if rec.version != 1 {
@@ -163,22 +175,7 @@ fn load_record(path: &Path) -> Result<Option<QuickPinRecord>, String> {
 
 /// Overwrites `quick_pin.json` with zeros and removes it from disk.
 pub fn remove_quick_pin(state_dir: &Path) {
-    let path = quick_pin_path(state_dir);
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-        return;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return;
-    }
-    let len = (meta.len() as usize).min(MAX_PIN_FILE_BYTES);
-    if len > 0
-        && let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&path)
-    {
-        let zeros = vec![0u8; len];
-        let _ = f.write_all(&zeros);
-        let _ = f.sync_all();
-    }
-    let _ = std::fs::remove_file(&path);
+    secure_wipe_and_remove_file(&quick_pin_path(state_dir), MAX_PIN_FILE_BYTES);
 }
 
 /// Returns whether a Quick PIN is configured and how many attempts remain.
@@ -216,13 +213,27 @@ pub fn save_quick_pin(
     fill_random(&mut salt)?;
     fill_random(&mut nonce)?;
 
-    let (enc_key, mac_key) =
-        derive_pin_keys(pin, &salt, params.mem_kib, params.iters, params.lanes)?;
+    let max_attempts = params.max_attempts.clamp(1, 10);
+    let mem_kib = params.mem_kib.clamp(4_096, 262_144);
+    let iters = params.iters.clamp(1, 10);
+    let lanes = params.lanes.clamp(1, 4);
+    let (enc_key, mac_key) = derive_pin_keys(pin, &salt, mem_kib, iters, lanes)?;
     let mut ciphertext = Zeroizing::new(master_password.expose().as_bytes().to_vec());
     let mut cipher = ChaCha20::new((&*enc_key).into(), (&nonce).into());
     cipher.apply_keystream(&mut ciphertext);
 
-    let mac = compute_record_mac(&mac_key, vault_name, &salt, &nonce, &ciphertext)?;
+    let mac = compute_record_mac(
+        &mac_key,
+        1,
+        vault_name,
+        max_attempts,
+        mem_kib,
+        iters,
+        lanes,
+        &salt,
+        &nonce,
+        &ciphertext,
+    )?;
     let rec = QuickPinRecord {
         version: 1,
         vault_name: vault_name.to_string(),
@@ -231,21 +242,34 @@ pub fn save_quick_pin(
         ciphertext_b64: B64.encode(&*ciphertext),
         mac_b64: B64.encode(mac),
         failed_attempts: 0,
-        max_attempts: params.max_attempts.clamp(1, 10),
-        argon2_mem_kib: params.mem_kib,
-        argon2_iters: params.iters,
-        argon2_lanes: params.lanes,
+        max_attempts,
+        argon2_mem_kib: mem_kib,
+        argon2_iters: iters,
+        argon2_lanes: lanes,
     };
     write_record(&quick_pin_path(state_dir), &rec)
 }
 
-/// Verifies `pin`, enforces the 5-attempt lockout (wiping `quick_pin.json` on exhaustion),
-/// and returns the unwrapped KDBX 4 master password strictly in memory.
-pub fn verify_and_unwrap_pin(state_dir: &Path, pin: &str) -> Result<SecretString, String> {
+/// Verifies `pin`, enforces the 5-attempt lockout (failing closed and wiping `quick_pin.json` on
+/// exhaustion or attempt-counter persistence error), binds verification to `expected_vault_name`
+/// when provided, and returns the unwrapped KDBX 4 master password strictly in memory.
+pub fn verify_and_unwrap_pin(
+    state_dir: &Path,
+    pin: &str,
+    expected_vault_name: Option<&str>,
+) -> Result<SecretString, String> {
     validate_pin_format(pin)?;
     let path = quick_pin_path(state_dir);
     let mut rec = load_record(&path)?
         .ok_or_else(|| "Quick PIN is not configured. Unlock with your master password.".to_string())?;
+    if let Some(expected) = expected_vault_name
+        && rec.vault_name != expected
+    {
+        return Err(format!(
+            "Quick PIN is configured for vault '{}', not '{expected}'. Unlock with your master password.",
+            rec.vault_name
+        ));
+    }
     let max_attempts = rec.max_attempts.max(1);
     if rec.failed_attempts >= max_attempts {
         remove_quick_pin(state_dir);
@@ -278,7 +302,18 @@ pub fn verify_and_unwrap_pin(state_dir: &Path, pin: &str) -> Result<SecretString
         rec.argon2_iters,
         rec.argon2_lanes,
     )?;
-    let expected_mac = compute_record_mac(&mac_key, &rec.vault_name, &salt, &nonce, &ciphertext)?;
+    let expected_mac = compute_record_mac(
+        &mac_key,
+        rec.version,
+        &rec.vault_name,
+        rec.max_attempts,
+        rec.argon2_mem_kib,
+        rec.argon2_iters,
+        rec.argon2_lanes,
+        &salt,
+        &nonce,
+        &ciphertext,
+    )?;
     let mac_ok: bool = expected_mac.ct_eq(&stored_mac).into();
 
     if !mac_ok {
@@ -289,7 +324,15 @@ pub fn verify_and_unwrap_pin(state_dir: &Path, pin: &str) -> Result<SecretString
                 "Quick PIN disabled after {max_attempts} failed attempts. Unlock with your master password."
             ));
         }
-        let _ = write_record(&path, &rec);
+        // Fail closed: if we cannot persist the incremented failure counter, wipe Quick PIN
+        // immediately so read-only / failing storage can never bypass the 5-attempt lockout.
+        if write_record(&path, &rec).is_err() {
+            remove_quick_pin(state_dir);
+            return Err(
+                "Quick PIN disabled because failed attempt state could not be recorded. Unlock with your master password."
+                    .to_string(),
+            );
+        }
         let left = max_attempts.saturating_sub(rec.failed_attempts);
         return Err(format!(
             "Incorrect PIN ({left} attempt{} remaining).",
@@ -332,25 +375,38 @@ mod tests {
         let raw_json = std::fs::read_to_string(quick_pin_path(&dir)).unwrap();
         assert!(!raw_json.contains("UltraStrong"));
 
-        // Valid PIN unwraps master password
-        let unwrapped = verify_and_unwrap_pin(&dir, "482917").unwrap();
+        // Valid PIN unwraps master password & rejects cross-vault mismatch
+        let unwrapped = verify_and_unwrap_pin(&dir, "482917", Some("Personal")).unwrap();
         assert_eq!(unwrapped.expose(), master.expose());
+        assert!(verify_and_unwrap_pin(&dir, "482917", Some("Work")).is_err());
+
+        // Tampering with authenticated policy/KDF params (e.g. max_attempts) must fail MAC!
+        let orig_json = std::fs::read_to_string(quick_pin_path(&dir)).unwrap();
+        let tampered_json = orig_json.replace("\"max_attempts\": 5", "\"max_attempts\": 99");
+        std::fs::write(quick_pin_path(&dir), tampered_json).unwrap();
+        assert!(verify_and_unwrap_pin(&dir, "482917", Some("Personal")).is_err());
+        // Restore authentic record and verify insecure 0644 permissions are rejected!
+        std::fs::write(quick_pin_path(&dir), &orig_json).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(quick_pin_path(&dir), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(verify_and_unwrap_pin(&dir, "482917", Some("Personal")).is_err());
+        std::fs::set_permissions(quick_pin_path(&dir), std::fs::Permissions::from_mode(0o600)).unwrap();
 
         // 4 wrong attempts decrement remaining counter; valid PIN resets it
         for expected_left in [4u8, 3, 2, 1] {
-            let err = verify_and_unwrap_pin(&dir, "000000").unwrap_err();
+            let err = verify_and_unwrap_pin(&dir, "000000", Some("Personal")).unwrap_err();
             assert!(err.contains(&expected_left.to_string()), "got: {err}");
             assert_eq!(quick_pin_status(&dir).remaining_attempts, expected_left);
         }
         assert_eq!(
-            verify_and_unwrap_pin(&dir, "482917").unwrap().expose(),
+            verify_and_unwrap_pin(&dir, "482917", Some("Personal")).unwrap().expose(),
             master.expose()
         );
         assert_eq!(quick_pin_status(&dir).remaining_attempts, 5);
 
         // 5 consecutive wrong attempts wipe quick_pin.json completely
         for _ in 0..5 {
-            assert!(verify_and_unwrap_pin(&dir, "999999").is_err());
+            assert!(verify_and_unwrap_pin(&dir, "999999", Some("Personal")).is_err());
         }
         assert!(!quick_pin_path(&dir).exists());
         assert!(!quick_pin_status(&dir).configured);

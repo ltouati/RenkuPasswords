@@ -44,14 +44,14 @@ use renku_passwords_core::pin::{
 };
 use renku_passwords_core::secret::{SecretString, constant_time_eq_bytes, secret_sha256};
 use renku_passwords_core::secret_store::{
-    SecretRequest, SecretStoreBridge, default_secret_socket_path, handle_vault_secret_request,
-    send_secret_request,
+    APP_GROUP_NAME, SecretRequest, SecretStoreBridge, default_secret_socket_path,
+    handle_vault_secret_request, kdbx_file_stamp, send_secret_request,
 };
 use renku_passwords_core::ssh::{SshKeyPair, export_keypair_to_ssh_dir, generate_ed25519_keypair};
 use renku_passwords_core::state::{LockState, PasswordSettings, default_state_dir};
 use renku_passwords_core::totp::TotpConfig;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +200,7 @@ pub struct PasswordsView {
     now_unix: u64,
     secret_bridge: Option<SecretStoreBridge>,
     daemon_external: bool,
+    vault_file_stamp: Option<(SystemTime, u64)>,
     pin_configured: bool,
     use_pin_unlock: bool,
     pin_draft: SecretString,
@@ -215,6 +216,7 @@ impl Drop for PasswordsView {
             mp.clear();
         }
         self.master_input.clear();
+        self.vault_file_stamp = None;
         self.pin_draft.clear();
         self.draft.clear_secrets();
         self.gen_preview.clear();
@@ -335,6 +337,7 @@ impl PasswordsView {
             now_unix: now_unix_secs(),
             secret_bridge,
             daemon_external,
+            vault_file_stamp: None,
             pin_configured,
             use_pin_unlock,
             pin_draft: SecretString::default(),
@@ -931,8 +934,17 @@ impl PasswordsView {
             return;
         }
 
+        let expected_vname = self
+            .vault_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Personal");
         let pw = if self.use_pin_unlock && self.pin_configured && self.vault_path.exists() {
-            match verify_and_unwrap_pin(&self.state_dir, self.master_input.expose()) {
+            match verify_and_unwrap_pin(
+                &self.state_dir,
+                self.master_input.expose(),
+                Some(expected_vname),
+            ) {
                 Ok(unwrapped) => unwrapped,
                 Err(err) => {
                     self.master_input.clear();
@@ -977,6 +989,7 @@ impl PasswordsView {
                     );
                 }
                 self.vault = Some(v);
+                self.vault_file_stamp = kdbx_file_stamp(&self.vault_path);
                 self.master_password = Some(pw);
                 self.master_input.clear();
                 self.unlocked = true;
@@ -1000,6 +1013,7 @@ impl PasswordsView {
             mp.clear();
         }
         self.master_input.clear();
+        self.vault_file_stamp = None;
         self.pin_draft.clear();
         self.pin_error = None;
         self.draft.clear_secrets();
@@ -1066,15 +1080,48 @@ impl PasswordsView {
         if self.demo_mode {
             return;
         }
-        if let (Some(vault), Some(pw)) = (self.vault.as_ref(), self.master_password.as_ref()) {
-            let path = vault
-                .path
-                .clone()
-                .unwrap_or_else(|| self.vault_path.clone());
+        let Some(pw) = self.master_password.clone() else {
+            return;
+        };
+        let path = self
+            .vault
+            .as_ref()
+            .and_then(|v| v.path.clone())
+            .unwrap_or_else(|| self.vault_path.clone());
+        // If renku-secretsd updated the KDBX 4 file externally (e.g. Calendar refreshed an OAuth
+        // token), merge newer RenkuOS Apps entries from disk before saving so no updates are lost.
+        let disk_stamp = kdbx_file_stamp(&path);
+        if disk_stamp.is_some()
+            && disk_stamp != self.vault_file_stamp
+            && let (Some(local_vault), Ok(mut disk_vault)) =
+                (self.vault.as_mut(), load_vault_file(&path, &pw))
+        {
+            for disk_entry in disk_vault.entries.iter().filter(|e| {
+                !e.deleted && e.vault_group == APP_GROUP_NAME
+            }) {
+                let tag = disk_entry.notes.lines().next();
+                if let Some(existing) = local_vault.entries.iter_mut().find(|e| {
+                    !e.deleted
+                        && e.vault_group == APP_GROUP_NAME
+                        && tag.is_some()
+                        && e.notes.lines().next() == tag
+                }) {
+                    if disk_entry.modified_unix > existing.modified_unix {
+                        *existing = disk_entry.clone();
+                    }
+                } else {
+                    local_vault.ensure_group(APP_GROUP_NAME);
+                    local_vault.add_entry(disk_entry.clone());
+                }
+            }
+            disk_vault.zeroize_all();
+        }
+        if let Some(vault) = self.vault.as_ref() {
             // Preserve loaded KDF parameters so saving never downgrades a stronger vault
             let opts = vault.save_options.unwrap_or_default();
-            match save_vault_file(&path, vault, pw, opts) {
+            match save_vault_file(&path, vault, &pw, opts) {
                 Ok(()) => {
+                    self.vault_file_stamp = kdbx_file_stamp(&path);
                     let _ = LockState::mark_unlocked(&self.state_dir, &vault.name, vault.active_count());
                 }
                 Err(err) => {
@@ -1553,7 +1600,18 @@ impl PasswordsView {
         match self.active_field {
             ActiveField::None => {}
             ActiveField::Search => self.search_query.push_str(&clean),
-            ActiveField::MasterPassword => self.master_input.push_str(&clean),
+            ActiveField::MasterPassword => {
+                if self.use_pin_unlock && self.pin_configured && self.vault_exists_cached {
+                    for c in clean.chars().filter(char::is_ascii_digit) {
+                        if self.master_input.len() < 8 {
+                            let mut buf = [0u8; 4];
+                            self.master_input.push_str(c.encode_utf8(&mut buf));
+                        }
+                    }
+                } else {
+                    self.master_input.push_str(&clean);
+                }
+            }
             ActiveField::EditTitle => self.draft.title.push_str(&clean),
             ActiveField::EditUser => self.draft.username.push_str(&clean),
             ActiveField::EditPassword => self.draft.password.push_str(&clean),

@@ -20,8 +20,8 @@ use renku_passwords_core::model::{
 use renku_passwords_core::pin::{PinWrapParams, remove_quick_pin, save_quick_pin};
 use renku_passwords_core::secret::SecretString;
 use renku_passwords_core::secret_store::{
-    AppPermissions, SecretRequest, default_secret_socket_path, run_persistent_secret_daemon,
-    run_secret_daemon, send_secret_request,
+    AppPermissions, SecretRequest, default_secret_socket_path, is_valid_app_name,
+    run_persistent_secret_daemon, run_secret_daemon, send_secret_request,
 };
 use renku_passwords_core::ssh::{
     AgentIdentity, SshKeyPair, export_keypair_to_ssh_dir_with_opts, generate_ed25519_keypair,
@@ -724,6 +724,9 @@ fn cmd_remove_pin(args: &[String]) -> Result<(), String> {
 fn cmd_app_allow(args: &[String]) -> Result<(), String> {
     let parsed = ParsedArgs::parse(args, &["--app", "--settings-dir"], &[])?;
     let app = parsed.val("--app").ok_or("--app <NAME> is required")?;
+    if !is_valid_app_name(app) {
+        return Err("invalid --app identifier (expected ASCII [A-Za-z0-9._-])".to_string());
+    }
     let state_dir = parsed
         .val("--settings-dir")
         .map(PathBuf::from)
@@ -738,6 +741,9 @@ fn cmd_app_allow(args: &[String]) -> Result<(), String> {
 fn cmd_app_revoke(args: &[String]) -> Result<(), String> {
     let parsed = ParsedArgs::parse(args, &["--app", "--settings-dir"], &[])?;
     let app = parsed.val("--app").ok_or("--app <NAME> is required")?;
+    if !is_valid_app_name(app) {
+        return Err("invalid --app identifier (expected ASCII [A-Za-z0-9._-])".to_string());
+    }
     let state_dir = parsed
         .val("--settings-dir")
         .map(PathBuf::from)
@@ -751,14 +757,21 @@ fn cmd_app_revoke(args: &[String]) -> Result<(), String> {
 
 fn cmd_install_autostart(_args: &[String]) -> Result<(), String> {
     #[cfg(target_os = "haiku")]
-    let launch_dir = PathBuf::from("/boot/home/config/settings/boot/launch");
+    let launch_dir = renku_passwords_core::fs_util::haiku_user_home_dir()
+        .join("config")
+        .join("settings")
+        .join("boot")
+        .join("launch");
     #[cfg(not(target_os = "haiku"))]
-    let launch_dir = std::env::temp_dir().join("renku-passwords-boot-launch");
+    let launch_dir = std::env::temp_dir().join(format!(
+        "renku-passwords-boot-launch-{}",
+        renku_passwords_core::fs_util::current_effective_uid().unwrap_or(0)
+    ));
     std::fs::create_dir_all(&launch_dir)
         .map_err(|e| format!("failed creating launch dir {}: {e}", launch_dir.display()))?;
     let script_path = launch_dir.join("renku-secretsd");
     let script = "#!/bin/sh\nexec /boot/system/bin/renku-passwords secret-daemon --persistent >/dev/null 2>&1 &\n";
-    renku_passwords_core::fs_util::atomic_write_file(&script_path, script.as_bytes(), 0o755, false)?;
+    renku_passwords_core::fs_util::atomic_write_file(&script_path, script.as_bytes(), 0o700, true)?;
     println!("[OK] Installed boot autostart script: {}", script_path.display());
     Ok(())
 }
