@@ -71,6 +71,8 @@ pub fn print_help() {
     println!("  secret-daemon [--vault <file>] [--socket <PATH>] [--settings-dir <DIR>]");
     println!("                [--persistent] [--no-app-approval] [--password-env <VAR>]");
     println!("  secret-status [--socket <PATH>] [--json]");
+    println!("  secret-unlock [--socket <PATH>] [--pin-env <VAR> | --password-env <VAR>]");
+    println!("  secret-lock   [--socket <PATH>]");
     println!("  set-pin   [--vault <file>] [--settings-dir <DIR>] [--password-env <VAR>] [--pin-env <VAR>] [--fast-kdf]");
     println!("  remove-pin [--settings-dir <DIR>]");
     println!("  app-allow  --app <APP> [--settings-dir <DIR>]");
@@ -97,6 +99,8 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "ssh-agent-verify"
             | "secret-daemon"
             | "secret-status"
+            | "secret-unlock"
+            | "secret-lock"
             | "set-pin"
             | "remove-pin"
             | "app-allow"
@@ -122,6 +126,8 @@ pub fn run_cli(cmd: &str, args: &[String]) -> Result<(), String> {
         "ssh-agent-verify" => cmd_ssh_agent_verify(args),
         "secret-daemon" => cmd_secret_daemon(args),
         "secret-status" => cmd_secret_status(args),
+        "secret-unlock" => cmd_secret_unlock(args),
+        "secret-lock" => cmd_secret_lock(args),
         "set-pin" => cmd_set_pin(args),
         "remove-pin" => cmd_remove_pin(args),
         "app-allow" => cmd_app_allow(args),
@@ -776,6 +782,48 @@ fn cmd_secret_status(args: &[String]) -> Result<(), String> {
             resp.vault
         );
     }
+    Ok(())
+}
+
+fn cmd_secret_unlock(args: &[String]) -> Result<(), String> {
+    let parsed = ParsedArgs::parse(
+        args,
+        &["--socket", "--pin-env", "--password-env"],
+        &[],
+    )?;
+    let socket = parsed
+        .val("--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_secret_socket_path);
+    let req = if let Some(pin_var) = parsed.val("--pin-env") {
+        let pin = std::env::var(pin_var)
+            .map_err(|_| format!("environment variable '{pin_var}' is not set"))?;
+        SecretRequest::UnlockPin {
+            pin: SecretString::new(pin),
+        }
+    } else {
+        let password = read_secret_from_env_or_stdin(&parsed, "--password-env")?;
+        SecretRequest::Unlock { password }
+    };
+    let resp = send_secret_request(&socket, &req)?;
+    if !resp.ok || !resp.unlocked {
+        return Err(resp.error.unwrap_or_else(|| "Secret store unlock failed".to_string()));
+    }
+    println!("[OK] Secret Store unlocked (vault: {})", resp.vault);
+    Ok(())
+}
+
+fn cmd_secret_lock(args: &[String]) -> Result<(), String> {
+    let parsed = ParsedArgs::parse(args, &["--socket"], &[])?;
+    let socket = parsed
+        .val("--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_secret_socket_path);
+    let resp = send_secret_request(&socket, &SecretRequest::Lock)?;
+    if !resp.ok {
+        return Err(resp.error.unwrap_or_else(|| "Secret store lock failed".to_string()));
+    }
+    println!("[OK] Secret Store locked in place.");
     Ok(())
 }
 

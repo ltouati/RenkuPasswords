@@ -221,10 +221,12 @@ case_secret_store_daemon_and_lock() {
   ! kill -0 "$DAEMON_PID" 2>/dev/null
   wait "$DAEMON_PID" 2>/dev/null || true
   test ! -e "$SEC_SOCK"
+}
 
-  # Persistent daemon mode + Quick PIN + per-app approval + compact --unlock-prompt render
+case_persistent_daemon_quick_pin_and_unlock_prompt() {
   export PW_PIN="246810"
-  /boot/system/bin/renku-passwords set-pin \
+  export PW_BAD_PIN="999999"
+  /boot/system/bin/renku-passwords set-pin --fast-kdf \
     --vault "$VAULT" --password-env PW_MASTER --pin-env PW_PIN --settings-dir "$WORK/state"
   /boot/system/bin/renku-passwords app-allow --app "RenkuCalendar" --settings-dir "$WORK/state"
 
@@ -232,7 +234,7 @@ case_secret_store_daemon_and_lock() {
   rm -f "$PERS_SOCK"
   /boot/system/bin/renku-passwords secret-daemon --persistent \
     --vault "$VAULT" --socket "$PERS_SOCK" --settings-dir "$WORK/state" \
-    > /tmp/pw_secret_persistent.log 2>&1 &
+    < /dev/null > /tmp/pw_secret_persistent.log 2>&1 &
   local PERS_PID=$!
   for _ in $(seq 1 30); do
     test -S "$PERS_SOCK" && break
@@ -240,14 +242,37 @@ case_secret_store_daemon_and_lock() {
   done
   test -S "$PERS_SOCK"
 
-  PST_OUT="$(/boot/system/bin/renku-passwords secret-status --socket "$PERS_SOCK" --json)"
-  echo "$PST_OUT" | grep -q '"unlocked": false'
-  echo "$PST_OUT" | grep -q '"pin_configured": true'
+  # 1. Persistent daemon boots locked with Quick PIN enabled
+  PST_LOCKED="$(/boot/system/bin/renku-passwords secret-status --socket "$PERS_SOCK" --json)"
+  echo "$PST_LOCKED" | grep -q '"unlocked": false'
+  echo "$PST_LOCKED" | grep -q '"pin_configured": true'
 
-  # Compact on-demand Unlock & App-Approval prompt headless render (exit code 1 on headless cancel is expected)
+  # 2. Wrong Quick PIN is rejected; valid Quick PIN unlocks the daemon in RAM
+  ! /boot/system/bin/renku-passwords secret-unlock --socket "$PERS_SOCK" --pin-env PW_BAD_PIN >/dev/null 2>&1
+  /boot/system/bin/renku-passwords secret-unlock --socket "$PERS_SOCK" --pin-env PW_PIN
+  PST_UNLOCKED="$(/boot/system/bin/renku-passwords secret-status --socket "$PERS_SOCK" --json)"
+  echo "$PST_UNLOCKED" | grep -q '"unlocked": true'
+
+  # 3. Lock in place -> daemon stays alive and transitions cleanly to locked
+  /boot/system/bin/renku-passwords secret-lock --socket "$PERS_SOCK"
+  kill -0 "$PERS_PID"
+  PST_RELOCKED="$(/boot/system/bin/renku-passwords secret-status --socket "$PERS_SOCK" --json)"
+  echo "$PST_RELOCKED" | grep -q '"unlocked": false'
+
+  # 4. Compact on-demand Unlock & App-Approval prompt: headless + live screenshot
   RENKU_PASSWORDS_SOCKET="$PERS_SOCK" /boot/system/apps/Passwords \
     --unlock-prompt --for-app RenkuCalendar --vault "$VAULT" --settings-dir "$WORK/state" \
     --light --locale en --headless-frames 2 || true
+
+  RENKU_PASSWORDS_SOCKET="$PERS_SOCK" /boot/system/apps/Passwords \
+    --unlock-prompt --for-app RenkuCalendar --vault "$VAULT" --settings-dir "$WORK/state" \
+    --light --locale en < /dev/null > /tmp/pw_unlock_prompt.log 2>&1 &
+  local PROMPT_PID=$!
+  e2e_wait_proc "apps/Passwords" 15
+  sleep 2
+  e2e_screenshot passwords_unlock_prompt_pin
+  e2e_kill_app "apps/Passwords"
+  wait "$PROMPT_PID" 2>/dev/null || true
 
   kill "$PERS_PID" 2>/dev/null || true
   wait "$PERS_PID" 2>/dev/null || true
@@ -599,6 +624,7 @@ e2e_run "KDBX 4 vault init, CRUD, TOTP, audit & wrong-password rejection" case_k
 e2e_run "KeePassXC 2.7 KDBX 4 interop fixture (<History>, AES-256-CBC, CDATA, Recycle Bin)" case_keepassxc_kdbx4_interop_fixture
 e2e_run "Ed25519 SSH keygen, 0600 export, live ssh-agent SIGN_REQUEST (RFC 8032) & quick-lock" case_ed25519_ssh_keygen_export_and_agent
 e2e_run "System Secret Store KDBX 4 daemon (passwords-secrets.sock) & quick-lock" case_secret_store_daemon_and_lock
+e2e_run "Persistent secret daemon, Quick PIN unlock, per-app Always Allow & --unlock-prompt" case_persistent_daemon_quick_pin_and_unlock_prompt
 e2e_run "Control Center quick-lock toggle & SpotLight capability plugin" case_control_center_widget_and_spotlight_plugin
 e2e_run "Headless GPUI software render (--headless-frames 5)" case_headless_gpui_render
 e2e_run "GUI 3-pane Light EN, Dark FR & Locked unlock screen" case_gui_light_dark_and_locked_screenshots
