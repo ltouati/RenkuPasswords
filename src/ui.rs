@@ -50,11 +50,10 @@ use renku_passwords_core::secret_store::{
 use renku_passwords_core::ssh::{SshKeyPair, export_keypair_to_ssh_dir, generate_ed25519_keypair};
 use renku_passwords_core::state::{LockState, PasswordSettings, default_state_dir};
 use renku_passwords_core::totp::TotpConfig;
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::task::{Context as TaskContext, Poll, Waker};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, Instant, SystemTime};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -62,63 +61,6 @@ use zeroize::{Zeroize, Zeroizing};
 /// while unlocked without a live 1-second countdown visible (never triggers a repaint unless
 /// the vault actually locks).
 const COARSE_LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(3);
-
-/// Zero-dependency event-driven async wakeup signal bridging the blocking `SecretStoreBridge`
-/// listener thread to a GPUI foreground task at 0 Hz when idle.
-#[derive(Default)]
-struct WakeSlot {
-    pending: bool,
-    closed: bool,
-    waker: Option<Waker>,
-}
-
-#[derive(Clone, Default)]
-struct AsyncSignal(Arc<Mutex<WakeSlot>>);
-
-impl AsyncSignal {
-    fn notify(&self) {
-        if let Ok(mut guard) = self.0.lock() {
-            guard.pending = true;
-            if let Some(w) = guard.waker.take() {
-                w.wake();
-            }
-        }
-    }
-
-    fn close(&self) {
-        if let Ok(mut guard) = self.0.lock() {
-            guard.closed = true;
-            if let Some(w) = guard.waker.take() {
-                w.wake();
-            }
-        }
-    }
-
-    fn wait(&self) -> WaitSignal {
-        WaitSignal(Arc::clone(&self.0))
-    }
-}
-
-struct WaitSignal(Arc<Mutex<WakeSlot>>);
-
-impl Future for WaitSignal {
-    type Output = bool;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        let Ok(mut guard) = self.0.lock() else {
-            return Poll::Ready(false);
-        };
-        if guard.pending {
-            guard.pending = false;
-            return Poll::Ready(true);
-        }
-        if guard.closed {
-            return Poll::Ready(false);
-        }
-        guard.waker = Some(cx.waker().clone());
-        Poll::Pending
-    }
-}
 
 /// Formats masked password bullets using Unicode character count (never UTF-8 byte length).
 pub(crate) fn masked_bullets(secret: &SecretString) -> String {
@@ -289,7 +231,8 @@ pub struct PasswordsView {
     toast_msg: Option<(String, Instant)>,
     now_unix: u64,
     secret_socket_path: PathBuf,
-    secret_wake: Option<AsyncSignal>,
+    secret_wake_tx: Option<SyncSender<()>>,
+    secret_wake_stop: Option<Arc<AtomicBool>>,
     secret_bridge: Option<SecretStoreBridge>,
     daemon_external: bool,
     vault_file_stamp: Option<(SystemTime, u64)>,
@@ -302,8 +245,11 @@ pub struct PasswordsView {
 
 impl Drop for PasswordsView {
     fn drop(&mut self) {
-        if let Some(ref wake) = self.secret_wake {
-            wake.close();
+        if let Some(ref stop) = self.secret_wake_stop {
+            stop.store(true, Ordering::Release);
+        }
+        if let Some(tx) = self.secret_wake_tx.take() {
+            let _ = tx.try_send(());
         }
         self.secret_bridge = None;
         if let Some(mut v) = self.vault.take() {
@@ -387,16 +333,25 @@ impl PasswordsView {
         let daemon_external = !demo_mode
             && secret_sock.exists()
             && send_secret_request(&secret_sock, &SecretRequest::Status).is_ok();
-        let (secret_wake, secret_bridge) = if demo_mode || daemon_external {
-            (None, None)
-        } else {
-            let wake = AsyncSignal::default();
-            let wake_cb = wake.clone();
-            match SecretStoreBridge::start_with_wake(secret_sock.clone(), move || wake_cb.notify()) {
-                Ok(bridge) => (Some(wake), Some(bridge)),
-                Err(_) => (None, None),
-            }
-        };
+        let (secret_wake_tx, secret_wake_stop, secret_wake_rx, secret_bridge) =
+            if demo_mode || daemon_external {
+                (None, None, None, None)
+            } else {
+                let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
+                let wake_stop = Arc::new(AtomicBool::new(false));
+                let wake_tx_bridge = wake_tx.clone();
+                match SecretStoreBridge::start_with_wake(secret_sock.clone(), move || {
+                    let _ = wake_tx_bridge.try_send(());
+                }) {
+                    Ok(bridge) => (
+                        Some(wake_tx),
+                        Some(Arc::clone(&wake_stop)),
+                        Some((wake_rx, wake_stop)),
+                        Some(bridge),
+                    ),
+                    Err(_) => (None, None, None, None),
+                }
+            };
         let pin_configured = !demo_mode && quick_pin_status(&state_dir).configured;
         let use_pin_unlock = pin_configured && vault_exists_cached;
 
@@ -449,7 +404,8 @@ impl PasswordsView {
             toast_msg: None,
             now_unix: now_unix_secs(),
             secret_socket_path: secret_sock,
-            secret_wake: secret_wake.clone(),
+            secret_wake_tx,
+            secret_wake_stop,
             secret_bridge,
             daemon_external,
             vault_file_stamp: None,
@@ -461,10 +417,23 @@ impl PasswordsView {
         };
         view.rebuild_menus();
 
-        // Event-driven wakeup for incoming System Secret Store IPC requests (0 Hz when idle!).
-        if let Some(wake) = secret_wake {
+        // Event-driven wakeup for incoming System Secret Store IPC requests (0 Hz when idle,
+        // lock-free bounded sync_channel).
+        if let Some((wake_rx, stop_flag)) = secret_wake_rx {
             cx.spawn(async move |this, cx| {
-                while wake.wait().await {
+                let mut rx = wake_rx;
+                loop {
+                    let (next_rx, woken) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let ok = rx.recv().is_ok();
+                            (rx, ok)
+                        })
+                        .await;
+                    rx = next_rx;
+                    if !woken || stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
                     let keep = this.update(cx, |v, cx| v.poll_secret_store(cx)).is_ok();
                     if !keep {
                         break;
