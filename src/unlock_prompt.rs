@@ -15,7 +15,7 @@ use gpui::{
     Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Render, Styled, Window, div, img, px, rgb,
 };
-use renku_kit::HaikuTheme;
+use renku_kit::{CaretBlinkState, HaikuTheme};
 use renku_passwords_core::i18n::Catalog;
 use renku_passwords_core::pin::quick_pin_status;
 use renku_passwords_core::secret::SecretString;
@@ -87,6 +87,7 @@ pub struct UnlockPromptView {
     remaining_attempts: u8,
     input: SecretString,
     error_msg: Option<String>,
+    caret_blink: CaretBlinkState,
     succeeded: Rc<Cell<bool>>,
 }
 
@@ -141,6 +142,7 @@ impl UnlockPromptView {
             remaining_attempts: pin_st.remaining_attempts,
             input: SecretString::default(),
             error_msg,
+            caret_blink: CaretBlinkState::new(),
             succeeded,
         }
     }
@@ -174,6 +176,7 @@ impl UnlockPromptView {
                 Ok(resp) if resp.ok && resp.unlocked => {
                     self.input.clear();
                     self.vault_unlocked = true;
+                    self.caret_blink.disarm();
                 }
                 Ok(resp) => {
                     self.input.clear();
@@ -187,11 +190,13 @@ impl UnlockPromptView {
                         resp.error
                             .unwrap_or_else(|| "Unlock failed.".to_string()),
                     );
+                    self.caret_blink.reset();
                     cx.notify();
                     return;
                 }
                 Err(err) => {
                     self.error_msg = Some(err);
+                    self.caret_blink.reset();
                     cx.notify();
                     return;
                 }
@@ -225,12 +230,14 @@ impl UnlockPromptView {
             "enter" | "return" => self.submit(cx),
             "backspace" => {
                 self.input.pop();
+                self.caret_blink.reset();
                 cx.notify();
             }
             "tab" if !self.vault_unlocked && self.pin_available => {
                 self.use_pin_mode = !self.use_pin_mode;
                 self.input.clear();
                 self.error_msg = None;
+                self.caret_blink.reset();
                 cx.notify();
             }
             _ => {
@@ -251,6 +258,7 @@ impl UnlockPromptView {
                     } else if self.input.len() < 256 {
                         self.input.push_str(ch);
                     }
+                    self.caret_blink.reset();
                     cx.notify();
                 }
             }
@@ -305,6 +313,10 @@ impl Render for UnlockPromptView {
             self.tr("Master Password").to_string()
         };
         let masked = "•".repeat(self.input.len().min(32));
+        let caret_active = !self.vault_unlocked;
+        self.caret_blink.ensure(caret_active, cx);
+        let caret_visible = caret_active && self.caret_blink.is_visible();
+        let caret_h = (s(13.0) * 1.15).round();
 
         div()
             .size_full()
@@ -387,6 +399,7 @@ impl Render for UnlockPromptView {
                                                             this.use_pin_mode = !this.use_pin_mode;
                                                             this.input.clear();
                                                             this.error_msg = None;
+                                                            this.caret_blink.reset();
                                                             cx.notify();
                                                         }),
                                                     )
@@ -404,9 +417,23 @@ impl Render for UnlockPromptView {
                                         .border_color(rgb(accent))
                                         .flex()
                                         .items_center()
-                                        .text_size(px(s(13.0)))
-                                        .text_color(rgb(fg))
-                                        .child(format!("{masked}|")),
+                                        .gap(px(1.0))
+                                        .when(!masked.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(s(13.0)))
+                                                    .text_color(rgb(fg))
+                                                    .child(masked),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .w(px(1.5))
+                                                .h(px(caret_h))
+                                                .when(caret_visible, |c| c.bg(rgb(fg))),
+                                        ),
                                 ),
                         )
                     })

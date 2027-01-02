@@ -24,7 +24,7 @@ use gpui::{
 use renku_kit::menu_bar::{MenuBarState, TopMenu};
 use renku_kit::theme::lerp_color;
 use renku_kit::{
-    HaikuTheme, MenuItem, drain_evicted_aa_images, renku_menu_bar_backdrop,
+    CaretBlinkState, HaikuTheme, MenuItem, drain_evicted_aa_images, renku_menu_bar_backdrop,
     renku_menu_bar_interactive, renku_popup_menu_items,
 };
 use renku_passwords_core::fs_util::{atomic_write_file, read_regular_text_bounded};
@@ -205,6 +205,7 @@ pub struct PasswordsView {
     use_pin_unlock: bool,
     pin_draft: SecretString,
     pin_error: Option<String>,
+    caret_blink: CaretBlinkState,
 }
 
 impl Drop for PasswordsView {
@@ -342,6 +343,7 @@ impl PasswordsView {
             use_pin_unlock,
             pin_draft: SecretString::default(),
             pin_error: None,
+            caret_blink: CaretBlinkState::new(),
         };
         view.rebuild_menus();
 
@@ -538,7 +540,7 @@ impl PasswordsView {
                 } else {
                     (cur + 1) % EDIT_FIELDS.len()
                 };
-                self.active_field = EDIT_FIELDS[next];
+                self.set_active_field(EDIT_FIELDS[next]);
                 cx.notify();
             }
             "enter" | "return" => {
@@ -1026,7 +1028,7 @@ impl PasswordsView {
         self.reveal_edit_secrets = false;
         self.modal = ActiveModal::None;
         self.context_menu = None;
-        self.active_field = ActiveField::MasterPassword;
+        self.set_active_field(ActiveField::MasterPassword);
         if let Some(ref ct) = self.clipboard_timer
             && let Some(cur) = cx.read_from_clipboard()
             && let Some(txt) = cur.text()
@@ -1151,7 +1153,7 @@ impl PasswordsView {
             ..EditDraft::default()
         };
         self.modal = ActiveModal::EditItem { editing_id: None };
-        self.active_field = ActiveField::EditTitle;
+        self.set_active_field(ActiveField::EditTitle);
         self.context_menu = None;
         cx.notify();
     }
@@ -1179,7 +1181,7 @@ impl PasswordsView {
         self.modal = ActiveModal::EditItem {
             editing_id: Some(entry.id_hex()),
         };
-        self.active_field = ActiveField::EditTitle;
+        self.set_active_field(ActiveField::EditTitle);
         self.context_menu = None;
         cx.notify();
     }
@@ -1399,7 +1401,7 @@ impl PasswordsView {
                     self.pin_draft.clear();
                     self.pin_error = None;
                     self.modal = ActiveModal::SetQuickPin;
-                    self.active_field = ActiveField::QuickPinInput;
+                    self.set_active_field(ActiveField::QuickPinInput);
                     cx.notify();
                 }
             }
@@ -1558,7 +1560,7 @@ impl PasswordsView {
                 "c" if nav_ready => self.dispatch_cmd(PwCmd::CopyPass, cx),
                 "t" if nav_ready => self.dispatch_cmd(PwCmd::CopyTotp, cx),
                 "f" if self.unlocked && !in_modal => {
-                    self.active_field = ActiveField::Search;
+                    self.set_active_field(ActiveField::Search);
                     cx.notify();
                 }
                 "1" if nav_ready => self.dispatch_cmd(PwCmd::FilterAll, cx),
@@ -1590,7 +1592,37 @@ impl PasswordsView {
         }
     }
 
+    fn set_active_field(&mut self, field: ActiveField) {
+        self.active_field = field;
+        self.caret_blink.reset();
+    }
+
+    fn has_active_text_input(&self) -> bool {
+        if !self.unlocked {
+            self.active_field == ActiveField::MasterPassword
+        } else {
+            match self.modal {
+                ActiveModal::SetQuickPin => self.active_field == ActiveField::QuickPinInput,
+                ActiveModal::EditItem { .. } => matches!(
+                    self.active_field,
+                    ActiveField::EditTitle
+                        | ActiveField::EditUser
+                        | ActiveField::EditPassword
+                        | ActiveField::EditUrl
+                        | ActiveField::EditTotp
+                        | ActiveField::EditApiToken
+                        | ActiveField::EditNotes
+                ),
+                ActiveModal::None => self.active_field == ActiveField::Search,
+                ActiveModal::Generator
+                | ActiveModal::Audit
+                | ActiveModal::ConfirmPurge { .. } => false,
+            }
+        }
+    }
+
     fn insert_into_active_field(&mut self, text: &str) {
+        self.caret_blink.reset();
         let mut clean = Zeroizing::new(String::with_capacity(text.len()));
         for c in text.chars() {
             if !c.is_control() || (c == '\n' && self.active_field == ActiveField::EditNotes) {
@@ -1631,6 +1663,7 @@ impl PasswordsView {
     }
 
     fn backspace_active_field(&mut self) {
+        self.caret_blink.reset();
         match self.active_field {
             ActiveField::None => {}
             ActiveField::Search => {
@@ -1664,6 +1697,55 @@ impl PasswordsView {
                 self.pin_draft.pop();
             }
         }
+    }
+}
+
+fn render_input_line_with_caret(
+    value: Option<String>,
+    placeholder: String,
+    focused: bool,
+    caret_visible: bool,
+    font_sz: f32,
+    fg: u32,
+    muted: u32,
+) -> gpui::Div {
+    let caret_h = (font_sz * 1.15).round();
+    let caret = div()
+        .flex_shrink_0()
+        .w(px(1.5))
+        .h(px(caret_h))
+        .when(caret_visible, |c| c.bg(rgb(fg)));
+    match value {
+        Some(text) => div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap(px(1.0))
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .text_size(px(font_sz))
+                    .text_color(rgb(fg))
+                    .child(text),
+            )
+            .when(focused, |row| row.child(caret)),
+        None => div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .when(focused, |row| row.child(caret))
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .text_size(px(font_sz))
+                    .text_color(rgb(muted))
+                    .child(placeholder),
+            ),
     }
 }
 
@@ -1706,6 +1788,9 @@ impl Render for PasswordsView {
         let s = |v: f32| (v * ui_scale).round();
         let small_sz = (font_sz * 0.88).round();
         let title_sz = (font_sz * 1.42).round();
+        let caret_active = self.has_active_text_input();
+        self.caret_blink.ensure(caret_active, cx);
+        let caret_visible = caret_active && self.caret_blink.is_visible();
 
         // 1. Native Haiku Menu Bar (`File | Edit | Vault | View`)
         let entity = cx.entity().clone();
@@ -1744,11 +1829,6 @@ impl Render for PasswordsView {
 
         // 2. Icon-free Top Toolbar
         let search_focused = self.unlocked && self.active_field == ActiveField::Search;
-        let search_text = if self.search_query.is_empty() {
-            self.tr("Search passwords…").to_string()
-        } else {
-            self.search_query.clone()
-        };
         let search_box = div()
             .id("pw-search-box")
             .w(px(s(264.0)))
@@ -1772,7 +1852,7 @@ impl Render for PasswordsView {
                     if !this.unlocked {
                         return;
                     }
-                    this.active_field = ActiveField::Search;
+                    this.set_active_field(ActiveField::Search);
                     cx.notify();
                 }),
             )
@@ -1781,18 +1861,15 @@ impl Render for PasswordsView {
                     .w(px(s(14.0)))
                     .h(px(s(14.0))),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .text_size(px(font_sz))
-                    .text_color(rgb(if !self.unlocked || self.search_query.is_empty() {
-                        muted
-                    } else {
-                        fg
-                    }))
-                    .child(search_text),
-            );
+            .child(render_input_line_with_caret(
+                (!self.search_query.is_empty()).then(|| self.search_query.clone()),
+                self.tr("Search passwords…").to_string(),
+                search_focused,
+                search_focused && caret_visible,
+                font_sz,
+                if !self.unlocked { muted } else { fg },
+                muted,
+            ));
 
         let status_pill_bg = if self.unlocked {
             if dark { 0x1E3B2B } else { 0xE2F6EA }
@@ -3373,15 +3450,18 @@ impl PasswordsView {
             self.tr_fmt("{vault} ({n} vaults)", &[("{vault}", &vault_label), ("{n}", &v_cnt)])
         };
         let pin_mode = self.use_pin_unlock && self.pin_configured && vault_exists;
-        let masked = if self.master_input.is_empty() {
-            if pin_mode {
-                self.tr("Quick PIN").to_string()
-            } else {
-                self.tr("Master Password").to_string()
-            }
+        let master_placeholder = if pin_mode {
+            self.tr("Quick PIN").to_string()
         } else {
-            "•".repeat(self.master_input.len())
+            self.tr("Master Password").to_string()
         };
+        let master_masked = if self.master_input.is_empty() {
+            None
+        } else {
+            Some("•".repeat(self.master_input.len()))
+        };
+        let master_focused = self.active_field == ActiveField::MasterPassword;
+        let master_caret_visible = master_focused && self.caret_blink.is_visible();
 
         let mut card = div()
             .w(px(s(380.0)))
@@ -3431,7 +3511,7 @@ impl PasswordsView {
                     .rounded(px(7.0))
                     .bg(rgb(bg_inspector))
                     .border_1()
-                    .border_color(rgb(if self.active_field == ActiveField::MasterPassword {
+                    .border_color(rgb(if master_focused {
                         accent_blue
                     } else {
                         border
@@ -3442,20 +3522,19 @@ impl PasswordsView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _ev, _w, cx| {
-                            this.active_field = ActiveField::MasterPassword;
+                            this.set_active_field(ActiveField::MasterPassword);
                             cx.notify();
                         }),
                     )
-                    .child(
-                        div()
-                            .text_size(px(font_sz))
-                            .text_color(rgb(if self.master_input.is_empty() {
-                                muted
-                            } else {
-                                fg
-                            }))
-                            .child(masked),
-                    ),
+                    .child(render_input_line_with_caret(
+                        master_masked,
+                        master_placeholder,
+                        master_focused,
+                        master_caret_visible,
+                        font_sz,
+                        fg,
+                        muted,
+                    )),
             );
 
         if self.pin_configured && vault_exists {
@@ -3481,7 +3560,7 @@ impl PasswordsView {
                                     this.use_pin_unlock = !this.use_pin_unlock;
                                     this.master_input.clear();
                                     this.unlock_error = None;
-                                    this.active_field = ActiveField::MasterPassword;
+                                    this.set_active_field(ActiveField::MasterPassword);
                                     cx.notify();
                                 }),
                             )
@@ -4222,6 +4301,7 @@ impl PasswordsView {
                         "•".repeat(sec.len().clamp(1, 24))
                     }
                 };
+                let caret_visible = self.caret_blink.is_visible();
                 let field = |id: &'static str,
                              label: String,
                              val: String,
@@ -4253,17 +4333,19 @@ impl PasswordsView {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _ev, _w, cx| {
-                                        this.active_field = target;
+                                        this.set_active_field(target);
                                         cx.notify();
                                     }),
                                 )
-                                .child(
-                                    div()
-                                        .overflow_hidden()
-                                        .text_size(px(font_sz))
-                                        .text_color(rgb(fg))
-                                        .child(val),
-                                ),
+                                .child(render_input_line_with_caret(
+                                    if val.is_empty() { None } else { Some(val) },
+                                    String::new(),
+                                    focused,
+                                    focused && caret_visible,
+                                    font_sz,
+                                    fg,
+                                    muted,
+                                )),
                         )
                 };
 
@@ -4666,11 +4748,14 @@ impl PasswordsView {
                     )
             }
             ActiveModal::SetQuickPin => {
+                let pin_placeholder = self.tr("Quick PIN").to_string();
                 let masked_pin = if self.pin_draft.is_empty() {
-                    self.tr("Quick PIN").to_string()
+                    None
                 } else {
-                    "•".repeat(self.pin_draft.len())
+                    Some("•".repeat(self.pin_draft.len()))
                 };
+                let pin_focused = self.active_field == ActiveField::QuickPinInput;
+                let caret_visible = self.caret_blink.is_visible();
                 div()
                     .w(px(s(400.0)))
                     .p(px(s(20.0)))
@@ -4709,13 +4794,15 @@ impl PasswordsView {
                             .border_color(rgb(accent_blue))
                             .flex()
                             .items_center()
-                            .text_size(px(font_sz))
-                            .text_color(rgb(if self.pin_draft.is_empty() {
-                                muted
-                            } else {
-                                fg
-                            }))
-                            .child(masked_pin),
+                            .child(render_input_line_with_caret(
+                                masked_pin,
+                                pin_placeholder,
+                                pin_focused,
+                                pin_focused && caret_visible,
+                                font_sz,
+                                fg,
+                                muted,
+                            )),
                     )
                     .when_some(self.pin_error.clone(), |el, err| {
                         el.child(
@@ -5793,6 +5880,97 @@ mod tests {
                     });
                     draw(cx);
                 }
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn headless_password_caret_blinks_when_focused_and_disarms_when_idle() {
+        let tmp = std::env::temp_dir().join(format!(
+            "renku_pw_caret_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let cfg = PasswordsLaunchConfig {
+            vault_path: Some(tmp.join("test.kdbx")),
+            settings_dir: Some(tmp.join("settings")),
+            e2e_actions_path: None,
+            demo_mode: false,
+            start_locked: true,
+        };
+
+        let platform = RenkuPlatform::new_headless_software(64);
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        gpui::Application::with_platform(platform).run(move |cx| {
+            let bounds = gpui::Bounds::new(
+                gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                gpui::size(gpui::px(980.0), gpui::px(640.0)),
+            );
+            let open = cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::default();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| PasswordsView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+            let passed_win = passed_app.clone();
+            cx.spawn(async move |cx| {
+                let handle = open.await.expect("open window");
+                let win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+
+                // 1. Locked view focuses MasterPassword and arms the 500 ms blink timer.
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(!view.unlocked);
+                    assert_eq!(view.active_field, ActiveField::MasterPassword);
+                    assert!(view.has_active_text_input());
+                    assert!(view.caret_blink.is_timer_armed());
+                    assert!(view.caret_blink.is_visible());
+                    assert!(view.caret_blink.is_visible_at(0));
+                    assert!(!view.caret_blink.is_visible_at(500));
+                });
+
+                // 2. Typing keeps caret solid and single timer armed.
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.insert_into_active_field("secret");
+                    cx.notify();
+                });
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.master_input.len(), 6);
+                    assert!(view.caret_blink.is_visible());
+                    assert!(view.caret_blink.is_timer_armed());
+                });
+
+                // 3. Clearing focus disarms the blink timer (0 Hz idle).
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.active_field = ActiveField::None;
+                    cx.notify();
+                });
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(!view.has_active_text_input());
+                    assert!(!view.caret_blink.is_timer_armed());
+                });
 
                 passed_win.set(true);
                 cx.update(|cx| cx.quit());
