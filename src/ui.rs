@@ -261,8 +261,8 @@ pub struct PasswordsView {
     last_activity: Instant,
     last_lock_check: Instant,
     last_known_lock_seq: u64,
-    tick_generation: u64,
-    tick_scheduled_delay: Option<Duration>,
+    tick_deadline: Option<Instant>,
+    tick_task: Option<gpui::Task<()>>,
 
     // Navigation & selection
     category: CategoryFilter,
@@ -288,6 +288,7 @@ pub struct PasswordsView {
     clipboard_timer: Option<ClipboardTimer>,
     toast_msg: Option<(String, Instant)>,
     now_unix: u64,
+    secret_socket_path: PathBuf,
     secret_wake: Option<AsyncSignal>,
     secret_bridge: Option<SecretStoreBridge>,
     daemon_external: bool,
@@ -391,7 +392,7 @@ impl PasswordsView {
         } else {
             let wake = AsyncSignal::default();
             let wake_cb = wake.clone();
-            match SecretStoreBridge::start_with_wake(secret_sock, move || wake_cb.notify()) {
+            match SecretStoreBridge::start_with_wake(secret_sock.clone(), move || wake_cb.notify()) {
                 Ok(bridge) => (Some(wake), Some(bridge)),
                 Err(_) => (None, None),
             }
@@ -426,8 +427,8 @@ impl PasswordsView {
             last_activity: now_inst,
             last_lock_check: now_inst,
             last_known_lock_seq,
-            tick_generation: 0,
-            tick_scheduled_delay: None,
+            tick_deadline: None,
+            tick_task: None,
             category: CategoryFilter::All,
             selected_group: None,
             audit_filter: None,
@@ -447,6 +448,7 @@ impl PasswordsView {
             clipboard_timer: None,
             toast_msg: None,
             now_unix: now_unix_secs(),
+            secret_socket_path: secret_sock,
             secret_wake: secret_wake.clone(),
             secret_bridge,
             daemon_external,
@@ -623,7 +625,9 @@ impl PasswordsView {
                 } else if self.context_menu.is_some() {
                     self.context_menu = None;
                 } else if in_modal {
-                    self.close_modal();
+                    if !(self.pin_busy && self.modal == ActiveModal::SetQuickPin) {
+                        self.close_modal();
+                    }
                 } else if !self.search_query.is_empty() || self.active_field == ActiveField::Search {
                     self.search_query.clear();
                     self.active_field = ActiveField::None;
@@ -785,30 +789,27 @@ impl PasswordsView {
 
     fn ensure_tick_timer(&mut self, cx: &mut Context<Self>) {
         let Some(delay) = self.next_tick_delay() else {
-            self.tick_generation = self.tick_generation.wrapping_add(1);
-            self.tick_scheduled_delay = None;
+            self.tick_deadline = None;
+            self.tick_task = None;
             return;
         };
-        if let Some(armed) = self.tick_scheduled_delay
-            && armed <= delay
+        let desired_deadline = Instant::now() + delay;
+        if let Some(armed_deadline) = self.tick_deadline
+            && self.tick_task.is_some()
+            && armed_deadline <= desired_deadline + Duration::from_millis(25)
         {
             return;
         }
-        self.tick_generation = self.tick_generation.wrapping_add(1);
-        let tick_gen = self.tick_generation;
-        self.tick_scheduled_delay = Some(delay);
-        cx.spawn(async move |this, cx| {
+        self.tick_deadline = Some(desired_deadline);
+        self.tick_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |v, cx| {
-                if v.tick_generation != tick_gen {
-                    return;
-                }
-                v.tick_scheduled_delay = None;
+                v.tick_deadline = None;
+                v.tick_task = None;
                 v.on_tick(cx);
                 v.ensure_tick_timer(cx);
             });
-        })
-        .detach();
+        }));
     }
 
     fn refresh_vault_discovery_cache(&mut self) {
@@ -823,10 +824,12 @@ impl PasswordsView {
     }
 
     fn close_modal(&mut self) {
+        if self.pin_busy && self.modal == ActiveModal::SetQuickPin {
+            return;
+        }
         self.draft.clear_secrets();
         self.pin_draft.clear();
         self.pin_error = None;
-        self.pin_busy = false;
         self.reveal_edit_secrets = false;
         self.modal = ActiveModal::None;
         self.active_field = if self.unlocked {
@@ -1167,7 +1170,6 @@ impl PasswordsView {
         let state_dir = self.state_dir.clone();
         let input = self.master_input.clone();
         let use_pin = self.use_pin_unlock && self.pin_configured;
-        let daemon_external = self.daemon_external;
         let epoch = self.session_epoch;
 
         cx.spawn(async move |this, cx| {
@@ -1218,18 +1220,8 @@ impl PasswordsView {
 
                     match loaded {
                         Ok(v) => {
-                            let _ = LockState::mark_unlocked(&state_dir, &v.name, v.active_count());
-                            let lock_seq = LockState::load_from_dir(&state_dir).lock_seq;
-                            if daemon_external {
-                                let _ = send_secret_request(
-                                    &default_secret_socket_path(),
-                                    &SecretRequest::Unlock {
-                                        password: pw.clone(),
-                                    },
-                                );
-                            }
                             let stamp = kdbx_file_stamp(&vault_path);
-                            Ok((v, pw, stamp, lock_seq))
+                            Ok((v, pw, stamp))
                         }
                         Err(err) => {
                             pw.clear();
@@ -1243,7 +1235,7 @@ impl PasswordsView {
             let _ = this.update(cx, |v, cx| {
                 v.unlock_busy = false;
                 if v.session_epoch != epoch {
-                    if let Ok((mut vault, mut pw, _, _)) = result {
+                    if let Ok((mut vault, mut pw, _)) = result {
                         vault.zeroize_all();
                         pw.clear();
                     }
@@ -1251,14 +1243,36 @@ impl PasswordsView {
                     return;
                 }
                 match result {
-                    Ok((vault, pw, stamp, lock_seq)) => {
+                    Ok((vault, pw, stamp)) => {
                         v.session_epoch = v.session_epoch.wrapping_add(1);
                         let first = vault
                             .entries
                             .iter()
                             .find(|e| !e.deleted)
                             .map(VaultEntry::id_hex);
-                        v.last_known_lock_seq = lock_seq;
+                        // Commit external lock_state & daemon unlock side effects only AFTER
+                        // confirming session_epoch still matches.
+                        let _ = LockState::mark_unlocked(
+                            &v.state_dir,
+                            &vault.name,
+                            vault.active_count(),
+                        );
+                        v.last_known_lock_seq = LockState::load_from_dir(&v.state_dir).lock_seq;
+                        if v.daemon_external {
+                            let daemon_sock = v.secret_socket_path.clone();
+                            let mut daemon_pw = pw.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = send_secret_request(
+                                        &daemon_sock,
+                                        &SecretRequest::Unlock {
+                                            password: daemon_pw.clone(),
+                                        },
+                                    );
+                                    daemon_pw.clear();
+                                })
+                                .detach();
+                        }
                         v.last_lock_check = Instant::now();
                         v.vault = Some(vault);
                         v.vault_file_stamp = stamp;
@@ -1327,7 +1341,7 @@ impl PasswordsView {
         if !self.demo_mode {
             let _ = LockState::request_lock(&self.state_dir);
             if self.daemon_external {
-                let _ = send_secret_request(&default_secret_socket_path(), &SecretRequest::Lock);
+                let _ = send_secret_request(&self.secret_socket_path, &SecretRequest::Lock);
             }
             self.last_known_lock_seq = LockState::load_from_dir(&self.state_dir).lock_seq;
             self.pin_configured = quick_pin_status(&self.state_dir).configured;
@@ -1636,30 +1650,34 @@ impl PasswordsView {
     }
 
     fn export_selected_ssh_key(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.current_entry().cloned() else {
+        let Some((name, pair)) = self.current_entry().and_then(|entry| {
+            if entry.ssh_private_key.is_empty() || entry.ssh_public_key.is_empty() {
+                return None;
+            }
+            let name = if entry.ssh_key_name.is_empty() {
+                "id_ed25519_renku".to_string()
+            } else {
+                entry.ssh_key_name.trim_end_matches(".pub").to_string()
+            };
+            Some((
+                name,
+                SshKeyPair {
+                    comment: entry.username.clone(),
+                    public_key_openssh: entry.ssh_public_key.clone(),
+                    private_key_pem: entry.ssh_private_key.clone(),
+                    fingerprint_sha256: entry.ssh_fingerprint.clone(),
+                },
+            ))
+        }) else {
             return;
         };
-        if entry.ssh_private_key.is_empty() || entry.ssh_public_key.is_empty() {
-            return;
-        }
         let home = std::env::var("HOME")
             .ok()
             .filter(|h| !h.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/boot/home"));
         let ssh_dir = home.join(".ssh");
-        let name = if entry.ssh_key_name.is_empty() {
-            "id_ed25519_renku"
-        } else {
-            entry.ssh_key_name.trim_end_matches(".pub")
-        };
-        let pair = SshKeyPair {
-            comment: entry.username,
-            public_key_openssh: entry.ssh_public_key,
-            private_key_pem: entry.ssh_private_key,
-            fingerprint_sha256: entry.ssh_fingerprint,
-        };
-        match export_keypair_to_ssh_dir(&ssh_dir, name, &pair) {
+        match export_keypair_to_ssh_dir(&ssh_dir, &name, &pair) {
             Ok(_) => self.show_toast(self.tr("Exported to ~/.ssh").to_string()),
             Err(err) => {
                 let msg = self.tr_fmt("SSH export error: {err}", &[("{err}", &err)]);
@@ -1778,7 +1796,7 @@ impl PasswordsView {
                 }
             }
             PwCmd::SetQuickPin => {
-                if self.unlocked && !self.demo_mode {
+                if self.unlocked && !self.demo_mode && !self.pin_busy {
                     self.pin_draft.clear();
                     self.pin_error = None;
                     self.modal = ActiveModal::SetQuickPin;
@@ -6621,6 +6639,22 @@ mod tests {
                         !view.on_tick(cx),
                         "coarse lock check with unchanged lock_state must not repaint"
                     );
+                });
+
+                // Toast visible: repeated ensure_tick_timer calls (e.g. from repaints) must NOT
+                // respawn a new timer task while the armed deadline is within 25ms.
+                let _ = h_existing.update(cx, |view, _, cx| {
+                    view.show_toast("Copied!".to_string());
+                    view.ensure_tick_timer(cx);
+                    let first_deadline = view.tick_deadline.expect("toast timer armed");
+                    std::thread::sleep(Duration::from_millis(10));
+                    view.ensure_tick_timer(cx);
+                    assert_eq!(
+                        view.tick_deadline,
+                        Some(first_deadline),
+                        "repaints during an active toast must reuse the existing tick timer"
+                    );
+                    view.toast_msg = None;
                 });
 
                 // External quick-lock request IS honored on the next coarse check and triggers repaint to locked screen.

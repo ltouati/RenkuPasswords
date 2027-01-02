@@ -777,17 +777,26 @@ impl SecretStoreBridge {
 impl Drop for SecretStoreBridge {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Drain any queued requests first so their reply `Sender<SecretResponse>`s
+        // drop immediately (0 ms) instead of blocking the listener thread up to
+        // `IPC_IO_TIMEOUT` (5s) in `rrx.recv_timeout(...)`.
+        while self.rx.try_recv().is_ok() {}
         // Only connect, join, and clean up if `socket_path` still points to the exact
         // socket inode we bound — avoids deleting another instance's socket or hanging
         // forever in `join()` if our socket file was externally replaced/unlinked.
         let still_ours =
             self.socket_inode.is_some() && path_dev_ino(&self.socket_path) == self.socket_inode;
         if still_ours {
-            let _ = UnixStream::connect(&self.socket_path);
-            if let Some(h) = self.handle.take() {
+            if UnixStream::connect(&self.socket_path).is_ok()
+                && let Some(h) = self.handle.take()
+            {
                 let _ = h.join();
+            } else {
+                let _ = self.handle.take();
             }
-            cleanup_socket_and_token(&self.socket_path);
+            if path_dev_ino(&self.socket_path) == self.socket_inode {
+                cleanup_socket_and_token(&self.socket_path);
+            }
         } else {
             let _ = self.handle.take();
         }
@@ -1662,6 +1671,35 @@ mod tests {
         assert!(drop_start.elapsed() < Duration::from_secs(2));
         assert!(!sock_path.exists());
         assert!(!socket_token_path(&sock_path).exists());
+
+        // Regression test: dropping SecretStoreBridge while an un-popped request is queued
+        // in `rx` must drain the reply channel immediately (0 ms) instead of hanging 5s.
+        let sock2 = dir.join("bridge_pending.sock");
+        let woken2 = Arc::new(AtomicBool::new(false));
+        let woken2_cb = Arc::clone(&woken2);
+        let bridge2 = SecretStoreBridge::start_with_wake(sock2.clone(), move || {
+            woken2_cb.store(true, Ordering::Release);
+        })
+        .expect("bridge2 start");
+        let client_sock2 = sock2.clone();
+        let client2 = thread::spawn(move || {
+            send_secret_request(&client_sock2, &SecretRequest::Status)
+        });
+        let wstart = Instant::now();
+        while !woken2.load(Ordering::Acquire) {
+            assert!(wstart.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Drop WITHOUT calling try_recv()!
+        let drop2_start = Instant::now();
+        drop(bridge2);
+        assert!(
+            drop2_start.elapsed() < Duration::from_secs(1),
+            "SecretStoreBridge::drop must not block 5s waiting on queued reply channels"
+        );
+        let resp2 = client2.join().unwrap().unwrap();
+        assert!(!resp2.ok);
+        assert!(!sock2.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

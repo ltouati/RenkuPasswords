@@ -212,6 +212,12 @@ impl VaultEntry {
     }
 }
 
+impl Drop for VaultEntry {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Vault {
     pub name: String,
