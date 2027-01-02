@@ -60,7 +60,11 @@ Weak Passwords	Passwords		Weak Passwords
 Reused Passwords	Passwords		Reused Passwords
 Missing 2FA	Passwords		Missing 2FA
 Unlock Passwords	Passwords		Unlock Passwords
-Enter your master password to decrypt your KDBX 4 vault.	Passwords		Enter your master password to decrypt your KDBX 4 vault.
+Enter your master password to unlock your vault.	Passwords		Enter your master password to unlock your vault.
+Choose a master password to protect your new vault.	Passwords		Choose a master password to protect your new vault.
+Unlocking…	Passwords		Unlocking…
+Saving…	Passwords		Saving…
+Starting…	Passwords		Starting…
 Master Password	Passwords		Master Password
 Unlock	Passwords		Unlock
 Create Vault	Passwords		Create Vault
@@ -80,8 +84,7 @@ Vault saved.	Passwords		Vault saved.
 Generated Ed25519 SSH keypair.	Passwords		Generated Ed25519 SSH keypair.
 {vault} ({n} vault)	Passwords		{vault} ({n} vault)
 {vault} ({n} vaults)	Passwords		{vault} ({n} vaults)
-{strength} · {bits} bits entropy	Passwords		{strength} · {bits} bits entropy
-{label} (otpauth:// or Base32)	Passwords		{label} (otpauth:// or Base32)
+{label} (Secret key or setup link)	Passwords		{label} (Secret key or setup link)
 just now	Passwords		just now
 {n} min ago	Passwords		{n} min ago
 1 hour ago	Passwords		1 hour ago
@@ -89,7 +92,7 @@ just now	Passwords		just now
 1 day ago	Passwords		1 day ago
 {n} days ago	Passwords		{n} days ago
 Lock Passwords Vault	Passwords		Lock Passwords Vault
-Immediately lock {vault} vault & zeroize memory	Passwords		Immediately lock {vault} vault & zeroize memory
+Lock {vault} vault and clear secrets from memory	Passwords		Lock {vault} vault and clear secrets from memory
 Vaults are already locked	Passwords		Vaults are already locked
 Clears all decrypted secrets from memory and locks open vaults.	Passwords		Clears all decrypted secrets from memory and locks open vaults.
 Generate Strong Password (20 chars)	Passwords		Generate Strong Password (20 chars)

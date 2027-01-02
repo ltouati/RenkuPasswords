@@ -60,7 +60,11 @@ Weak Passwords	Passwords		Mots de passe faibles
 Reused Passwords	Passwords		Mots de passe réutilisés
 Missing 2FA	Passwords		2FA manquante
 Unlock Passwords	Passwords		Déverrouiller Mots de passe
-Enter your master password to decrypt your KDBX 4 vault.	Passwords		Saisissez votre mot de passe maître pour déchiffrer votre coffre KDBX 4.
+Enter your master password to unlock your vault.	Passwords		Saisissez votre mot de passe maître pour déverrouiller votre coffre.
+Choose a master password to protect your new vault.	Passwords		Choisissez un mot de passe maître pour protéger votre nouveau coffre.
+Unlocking…	Passwords		Déverrouillage…
+Saving…	Passwords		Enregistrement…
+Starting…	Passwords		Démarrage…
 Master Password	Passwords		Mot de passe maître
 Unlock	Passwords		Déverrouiller
 Create Vault	Passwords		Créer un coffre
@@ -80,8 +84,7 @@ Vault saved.	Passwords		Coffre enregistré.
 Generated Ed25519 SSH keypair.	Passwords		Paire de clés SSH Ed25519 générée.
 {vault} ({n} vault)	Passwords		{vault} ({n} coffre)
 {vault} ({n} vaults)	Passwords		{vault} ({n} coffres)
-{strength} · {bits} bits entropy	Passwords		{strength} · {bits} bits d’entropie
-{label} (otpauth:// or Base32)	Passwords		{label} (otpauth:// ou Base32)
+{label} (Secret key or setup link)	Passwords		{label} (Clé secrète ou lien de configuration)
 just now	Passwords		à l’instant
 {n} min ago	Passwords		il y a {n} min
 1 hour ago	Passwords		il y a 1 heure
@@ -89,7 +92,7 @@ just now	Passwords		à l’instant
 1 day ago	Passwords		il y a 1 jour
 {n} days ago	Passwords		il y a {n} jours
 Lock Passwords Vault	Passwords		Verrouiller le coffre Mots de passe
-Immediately lock {vault} vault & zeroize memory	Passwords		Verrouiller immédiatement le coffre {vault} et effacer la mémoire
+Lock {vault} vault and clear secrets from memory	Passwords		Verrouiller le coffre {vault} et effacer les secrets de la mémoire
 Vaults are already locked	Passwords		Les coffres sont déjà verrouillés
 Clears all decrypted secrets from memory and locks open vaults.	Passwords		Efface tous les secrets déchiffrés de la mémoire et verrouille les coffres ouverts.
 Generate Strong Password (20 chars)	Passwords		Générer un mot de passe fort (20 car.)

@@ -60,7 +60,11 @@ Weak Passwords	Passwords		Schwache Passwörter
 Reused Passwords	Passwords		Wiederverwendete Passwörter
 Missing 2FA	Passwords		Fehlende 2FA
 Unlock Passwords	Passwords		Passwörter entsperren
-Enter your master password to decrypt your KDBX 4 vault.	Passwords		Geben Sie Ihr Master-Passwort ein, um Ihren KDBX-4-Tresor zu entschlüsseln.
+Enter your master password to unlock your vault.	Passwords		Geben Sie Ihr Master-Passwort ein, um Ihren Tresor zu entsperren.
+Choose a master password to protect your new vault.	Passwords		Wählen Sie ein Master-Passwort zum Schutz Ihres neuen Tresors.
+Unlocking…	Passwords		Entsperren…
+Saving…	Passwords		Speichern…
+Starting…	Passwords		Starten…
 Master Password	Passwords		Master-Passwort
 Unlock	Passwords		Entsperren
 Create Vault	Passwords		Tresor erstellen
@@ -80,8 +84,7 @@ Vault saved.	Passwords		Tresor gespeichert.
 Generated Ed25519 SSH keypair.	Passwords		Ed25519-SSH-Schlüsselpaar erzeugt.
 {vault} ({n} vault)	Passwords		{vault} ({n} Tresor)
 {vault} ({n} vaults)	Passwords		{vault} ({n} Tresore)
-{strength} · {bits} bits entropy	Passwords		{strength} · {bits} Bit Entropie
-{label} (otpauth:// or Base32)	Passwords		{label} (otpauth:// oder Base32)
+{label} (Secret key or setup link)	Passwords		{label} (Geheimer Schlüssel oder Einrichtungslink)
 just now	Passwords		gerade eben
 {n} min ago	Passwords		vor {n} Min.
 1 hour ago	Passwords		vor 1 Stunde
@@ -89,7 +92,7 @@ just now	Passwords		gerade eben
 1 day ago	Passwords		vor 1 Tag
 {n} days ago	Passwords		vor {n} Tagen
 Lock Passwords Vault	Passwords		Passwort-Tresor sperren
-Immediately lock {vault} vault & zeroize memory	Passwords		Tresor {vault} sofort sperren und Speicher löschen
+Lock {vault} vault and clear secrets from memory	Passwords		Tresor {vault} sperren und Geheimnisse aus dem Speicher löschen
 Vaults are already locked	Passwords		Tresore sind bereits gesperrt
 Clears all decrypted secrets from memory and locks open vaults.	Passwords		Löscht alle entschlüsselten Geheimnisse aus dem Speicher und sperrt offene Tresore.
 Generate Strong Password (20 chars)	Passwords		Starkes Passwort erzeugen (20 Zeichen)

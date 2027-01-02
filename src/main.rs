@@ -135,7 +135,8 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    let catalog = Catalog::load_for_locale(locale_override.as_deref());
+    let detected_locale = renku_kit::detect_system_locale(locale_override.as_deref());
+    let catalog = Catalog::load_for_locale(Some(&detected_locale));
     let platform = if let Some(frames) = headless_frames {
         RenkuPlatform::new_headless_software(frames)
     } else {
@@ -224,6 +225,7 @@ fn main() -> ExitCode {
         let launch_cfg = PasswordsLaunchConfig {
             vault_path,
             settings_dir,
+            secret_socket_path: None,
             e2e_actions_path,
             demo_mode,
             start_locked,

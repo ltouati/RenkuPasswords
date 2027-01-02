@@ -50,9 +50,89 @@ use renku_passwords_core::secret_store::{
 use renku_passwords_core::ssh::{SshKeyPair, export_keypair_to_ssh_dir, generate_ed25519_keypair};
 use renku_passwords_core::state::{LockState, PasswordSettings, default_state_dir};
 use renku_passwords_core::totp::TotpConfig;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime};
 use zeroize::{Zeroize, Zeroizing};
+
+/// Coarse cadence for background external-lock (`lock_state.json`) & idle auto-lock checks
+/// while unlocked without a live 1-second countdown visible (never triggers a repaint unless
+/// the vault actually locks).
+const COARSE_LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Zero-dependency event-driven async wakeup signal bridging the blocking `SecretStoreBridge`
+/// listener thread to a GPUI foreground task at 0 Hz when idle.
+#[derive(Default)]
+struct WakeSlot {
+    pending: bool,
+    closed: bool,
+    waker: Option<Waker>,
+}
+
+#[derive(Clone, Default)]
+struct AsyncSignal(Arc<Mutex<WakeSlot>>);
+
+impl AsyncSignal {
+    fn notify(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            guard.pending = true;
+            if let Some(w) = guard.waker.take() {
+                w.wake();
+            }
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            guard.closed = true;
+            if let Some(w) = guard.waker.take() {
+                w.wake();
+            }
+        }
+    }
+
+    fn wait(&self) -> WaitSignal {
+        WaitSignal(Arc::clone(&self.0))
+    }
+}
+
+struct WaitSignal(Arc<Mutex<WakeSlot>>);
+
+impl Future for WaitSignal {
+    type Output = bool;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let Ok(mut guard) = self.0.lock() else {
+            return Poll::Ready(false);
+        };
+        if guard.pending {
+            guard.pending = false;
+            return Poll::Ready(true);
+        }
+        if guard.closed {
+            return Poll::Ready(false);
+        }
+        guard.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+/// Formats masked password bullets using Unicode character count (never UTF-8 byte length).
+pub(crate) fn masked_bullets(secret: &SecretString) -> String {
+    "•".repeat(secret.expose().chars().count())
+}
+
+/// Formats masked password bullets clamped to `[min_chars, max_chars]` using Unicode char count.
+pub(crate) fn masked_bullets_clamped(
+    secret: &SecretString,
+    min_chars: usize,
+    max_chars: usize,
+) -> String {
+    "•".repeat(secret.expose().chars().count().clamp(min_chars, max_chars))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PwCmd {
@@ -139,6 +219,7 @@ struct ContextMenuState {
 struct ClipboardTimer {
     secret_hash: [u8; 32],
     expires_at: Instant,
+    last_displayed_secs: u64,
 }
 
 impl EditDraft {
@@ -171,8 +252,17 @@ pub struct PasswordsView {
     master_password: Option<SecretString>,
     master_input: SecretString,
     unlock_error: Option<String>,
+    unlock_busy: bool,
+    save_busy: bool,
+    save_pending: bool,
+    save_notify_pending: bool,
+    pin_busy: bool,
+    session_epoch: u64,
     last_activity: Instant,
+    last_lock_check: Instant,
     last_known_lock_seq: u64,
+    tick_generation: u64,
+    tick_scheduled_delay: Option<Duration>,
 
     // Navigation & selection
     category: CategoryFilter,
@@ -198,6 +288,7 @@ pub struct PasswordsView {
     clipboard_timer: Option<ClipboardTimer>,
     toast_msg: Option<(String, Instant)>,
     now_unix: u64,
+    secret_wake: Option<AsyncSignal>,
     secret_bridge: Option<SecretStoreBridge>,
     daemon_external: bool,
     vault_file_stamp: Option<(SystemTime, u64)>,
@@ -210,6 +301,10 @@ pub struct PasswordsView {
 
 impl Drop for PasswordsView {
     fn drop(&mut self) {
+        if let Some(ref wake) = self.secret_wake {
+            wake.close();
+        }
+        self.secret_bridge = None;
         if let Some(mut v) = self.vault.take() {
             v.zeroize_all();
         }
@@ -232,6 +327,7 @@ impl Drop for PasswordsView {
 pub struct PasswordsLaunchConfig {
     pub vault_path: Option<PathBuf>,
     pub settings_dir: Option<PathBuf>,
+    pub secret_socket_path: Option<PathBuf>,
     pub e2e_actions_path: Option<PathBuf>,
     pub demo_mode: bool,
     pub start_locked: bool,
@@ -248,6 +344,7 @@ impl PasswordsView {
         let PasswordsLaunchConfig {
             vault_path,
             settings_dir,
+            secret_socket_path,
             e2e_actions_path,
             demo_mode,
             start_locked,
@@ -285,19 +382,24 @@ impl PasswordsView {
             LockState::load_from_dir(&state_dir).lock_seq
         };
 
-        let secret_sock = default_secret_socket_path();
+        let secret_sock = secret_socket_path.unwrap_or_else(default_secret_socket_path);
         let daemon_external = !demo_mode
             && secret_sock.exists()
             && send_secret_request(&secret_sock, &SecretRequest::Status).is_ok();
-        let secret_bridge = if demo_mode || daemon_external {
-            None
+        let (secret_wake, secret_bridge) = if demo_mode || daemon_external {
+            (None, None)
         } else {
-            SecretStoreBridge::start(secret_sock).ok()
+            let wake = AsyncSignal::default();
+            let wake_cb = wake.clone();
+            match SecretStoreBridge::start_with_wake(secret_sock, move || wake_cb.notify()) {
+                Ok(bridge) => (Some(wake), Some(bridge)),
+                Err(_) => (None, None),
+            }
         };
-        let has_secret_bridge = secret_bridge.is_some();
         let pin_configured = !demo_mode && quick_pin_status(&state_dir).configured;
         let use_pin_unlock = pin_configured && vault_exists_cached;
 
+        let now_inst = Instant::now();
         let mut view = Self {
             theme,
             catalog,
@@ -315,8 +417,17 @@ impl PasswordsView {
             master_password: None,
             master_input: SecretString::default(),
             unlock_error: None,
-            last_activity: Instant::now(),
+            unlock_busy: false,
+            save_busy: false,
+            save_pending: false,
+            save_notify_pending: false,
+            pin_busy: false,
+            session_epoch: 0,
+            last_activity: now_inst,
+            last_lock_check: now_inst,
             last_known_lock_seq,
+            tick_generation: 0,
+            tick_scheduled_delay: None,
             category: CategoryFilter::All,
             selected_group: None,
             audit_filter: None,
@@ -336,6 +447,7 @@ impl PasswordsView {
             clipboard_timer: None,
             toast_msg: None,
             now_unix: now_unix_secs(),
+            secret_wake: secret_wake.clone(),
             secret_bridge,
             daemon_external,
             vault_file_stamp: None,
@@ -347,13 +459,10 @@ impl PasswordsView {
         };
         view.rebuild_menus();
 
-        // Fast 50ms poll for incoming System Secret Store IPC requests (zero Arc<Mutex>).
-        if has_secret_bridge {
+        // Event-driven wakeup for incoming System Secret Store IPC requests (0 Hz when idle!).
+        if let Some(wake) = secret_wake {
             cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
+                while wake.wait().await {
                     let keep = this.update(cx, |v, cx| v.poll_secret_store(cx)).is_ok();
                     if !keep {
                         break;
@@ -363,18 +472,10 @@ impl PasswordsView {
             .detach();
         }
 
-        // 1-second background ticker for TOTP countdown ring, clipboard auto-clear,
-        // auto-lock idle timeout, and Control Center / SpotLight lock requests.
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let keep = this.update(cx, |v, cx| v.on_tick(cx)).is_ok();
-                if !keep {
-                    break;
-                }
-            }
-        })
-        .detach();
+        // Demand-driven background ticker (0 Hz while locked/idle; 1 Hz only when a live
+        // TOTP countdown or clipboard auto-clear timer is active; coarse non-repainting check
+        // for external/idle auto-lock while unlocked).
+        view.ensure_tick_timer(cx);
 
         // Strictly opt-in deterministic E2E action runner (only when --e2e-actions is passed).
         if let Some(script_path) = e2e_actions_path
@@ -383,6 +484,20 @@ impl PasswordsView {
             let steps = parse_e2e_actions(&script_text);
             cx.spawn(async move |this, cx| {
                 for step in steps {
+                    // Wait for any in-flight async KDF unlock/save to settle before the next step.
+                    let mut busy_waited = 0u64;
+                    while busy_waited < 15_000 {
+                        let busy = this
+                            .update(cx, |v, _cx| v.unlock_busy || v.save_busy || v.pin_busy)
+                            .unwrap_or(false);
+                        if !busy {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                        busy_waited += 25;
+                    }
                     match step {
                         E2eAction::SleepMs(ms) => {
                             cx.background_executor()
@@ -626,6 +741,76 @@ impl PasswordsView {
         self.toast_msg = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
     }
 
+    pub(crate) fn show_unlocked_toolbar_controls(&self) -> bool {
+        self.unlocked
+    }
+
+    pub(crate) fn unlock_heading(&self) -> &str {
+        if self.vault_exists_cached {
+            self.tr("Unlock Passwords")
+        } else {
+            self.tr("Create Vault")
+        }
+    }
+
+    fn has_live_totp_visible(&self) -> bool {
+        self.unlocked
+            && self.modal == ActiveModal::None
+            && self.current_entry().is_some_and(VaultEntry::has_totp)
+    }
+
+    fn next_tick_delay(&self) -> Option<Duration> {
+        let mut delay: Option<Duration> = None;
+        let mut min_delay = |d: Duration| {
+            delay = Some(match delay {
+                Some(cur) => cur.min(d),
+                None => d,
+            });
+        };
+
+        if self.has_live_totp_visible() || self.clipboard_timer.is_some() {
+            min_delay(Duration::from_secs(1));
+        }
+        if let Some((_, until)) = &self.toast_msg {
+            let rem = until
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(50));
+            min_delay(rem);
+        }
+        if self.unlocked && !self.demo_mode {
+            min_delay(COARSE_LOCK_CHECK_INTERVAL);
+        }
+        delay
+    }
+
+    fn ensure_tick_timer(&mut self, cx: &mut Context<Self>) {
+        let Some(delay) = self.next_tick_delay() else {
+            self.tick_generation = self.tick_generation.wrapping_add(1);
+            self.tick_scheduled_delay = None;
+            return;
+        };
+        if let Some(armed) = self.tick_scheduled_delay
+            && armed <= delay
+        {
+            return;
+        }
+        self.tick_generation = self.tick_generation.wrapping_add(1);
+        let tick_gen = self.tick_generation;
+        self.tick_scheduled_delay = Some(delay);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.tick_generation != tick_gen {
+                    return;
+                }
+                v.tick_scheduled_delay = None;
+                v.on_tick(cx);
+                v.ensure_tick_timer(cx);
+            });
+        })
+        .detach();
+    }
+
     fn refresh_vault_discovery_cache(&mut self) {
         self.vault_exists_cached = self.vault_path.exists() || self.demo_mode;
         self.discovered_vault_count = discover_kdbx_files(
@@ -641,6 +826,7 @@ impl PasswordsView {
         self.draft.clear_secrets();
         self.pin_draft.clear();
         self.pin_error = None;
+        self.pin_busy = false;
         self.reveal_edit_secrets = false;
         self.modal = ActiveModal::None;
         self.active_field = if self.unlocked {
@@ -650,48 +836,75 @@ impl PasswordsView {
         };
     }
 
-    fn on_tick(&mut self, cx: &mut Context<Self>) {
-        self.now_unix = now_unix_secs();
-        let mut needs_redraw = self.unlocked || self.clipboard_timer.is_some();
+    /// Processes periodic timers and returns `true` only when a visible UI value changed
+    /// and a repaint (`cx.notify()`) was triggered.
+    fn on_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let prev_unix = self.now_unix;
+        let mut needs_redraw = false;
 
-        // Clear expired toast
-        if let Some((_, until)) = &self.toast_msg {
-            needs_redraw = true;
-            if Instant::now() >= *until {
-                self.toast_msg = None;
+        if self.has_live_totp_visible() {
+            let now = now_unix_secs();
+            if now != prev_unix {
+                self.now_unix = now;
+                needs_redraw = true;
             }
         }
 
-        // Auto-clear clipboard if our copied secret hash still matches clipboard text
-        if let Some(ref ct) = self.clipboard_timer
-            && Instant::now() >= ct.expires_at
+        // Clear expired toast (do not repaint while toast is unchanged).
+        if let Some((_, until)) = &self.toast_msg
+            && Instant::now() >= *until
         {
-            if let Some(cur) = cx.read_from_clipboard()
-                && let Some(txt) = cur.text()
-                && constant_time_eq_bytes(&secret_sha256(&txt), &ct.secret_hash)
-            {
-                cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-            }
-            self.clipboard_timer = None;
+            self.toast_msg = None;
             needs_redraw = true;
+        }
+
+        // Auto-clear clipboard if our copied secret hash still matches clipboard text;
+        // only repaint when the displayed remaining seconds actually changes.
+        if let Some(ref mut ct) = self.clipboard_timer {
+            let now = Instant::now();
+            if now >= ct.expires_at {
+                let hash = ct.secret_hash;
+                if let Some(cur) = cx.read_from_clipboard()
+                    && let Some(txt) = cur.text()
+                    && constant_time_eq_bytes(&secret_sha256(&txt), &hash)
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+                }
+                self.clipboard_timer = None;
+                needs_redraw = true;
+            } else {
+                let rem = ct.expires_at.saturating_duration_since(now).as_secs();
+                if rem != ct.last_displayed_secs {
+                    ct.last_displayed_secs = rem;
+                    needs_redraw = true;
+                }
+            }
         }
 
         // Enforce auto-lock timeout & external quick-lock signals (Control Center / SpotLight)
-        if self.unlocked && !self.demo_mode {
-            let idle_limit = Duration::from_secs(u64::from(self.settings.auto_lock_minutes.max(1)) * 60);
+        // on a coarse non-repainting cadence instead of reading `lock_state.json` every 1s.
+        if self.unlocked
+            && !self.demo_mode
+            && self.last_lock_check.elapsed() >= COARSE_LOCK_CHECK_INTERVAL
+        {
+            self.last_lock_check = Instant::now();
+            let idle_limit =
+                Duration::from_secs(u64::from(self.settings.auto_lock_minutes.max(1)) * 60);
             let ext_lock = LockState::load_from_dir(&self.state_dir);
             let external_requested = !ext_lock.unlocked
-                && (ext_lock.lock_seq > self.last_known_lock_seq || self.last_known_lock_seq == 0 && ext_lock.lock_requested_at > 0);
+                && (ext_lock.lock_seq > self.last_known_lock_seq
+                    || (self.last_known_lock_seq == 0 && ext_lock.lock_requested_at > 0));
             if external_requested || self.last_activity.elapsed() >= idle_limit {
                 self.last_known_lock_seq = ext_lock.lock_seq;
                 self.lock_vault(cx);
-                return;
+                return true;
             }
         }
 
         if needs_redraw {
             cx.notify();
         }
+        needs_redraw
     }
 
     fn rebuild_menus(&mut self) {
@@ -906,13 +1119,18 @@ impl PasswordsView {
             self.clipboard_timer = Some(ClipboardTimer {
                 secret_hash: secret_sha256(value),
                 expires_at: Instant::now() + Duration::from_secs(clear_secs),
+                last_displayed_secs: clear_secs,
             });
         }
         self.show_toast(self.tr("Copied!").to_string());
+        self.ensure_tick_timer(cx);
         cx.notify();
     }
 
     fn unlock_vault(&mut self, cx: &mut Context<Self>) {
+        if self.unlock_busy {
+            return;
+        }
         self.touch_activity();
         self.unlock_error = None;
 
@@ -920,12 +1138,15 @@ impl PasswordsView {
             let v = Vault::build_demo_vault();
             let first = v.entries.iter().find(|e| !e.deleted).map(VaultEntry::id_hex);
             // Demo mode never overwrites real user lock_state.json
+            self.session_epoch = self.session_epoch.wrapping_add(1);
             self.vault = Some(v);
             self.unlocked = true;
             self.selected_entry_id = first;
             self.master_input.clear();
             self.active_field = ActiveField::None;
+            self.now_unix = now_unix_secs();
             self.rebuild_menus();
+            self.ensure_tick_timer(cx);
             cx.notify();
             return;
         }
@@ -936,78 +1157,144 @@ impl PasswordsView {
             return;
         }
 
-        let expected_vname = self
-            .vault_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Personal");
-        let pw = if self.use_pin_unlock && self.pin_configured && self.vault_path.exists() {
-            match verify_and_unwrap_pin(
-                &self.state_dir,
-                self.master_input.expose(),
-                Some(expected_vname),
-            ) {
-                Ok(unwrapped) => unwrapped,
-                Err(err) => {
-                    self.master_input.clear();
-                    self.pin_configured = quick_pin_status(&self.state_dir).configured;
-                    if !self.pin_configured {
-                        self.use_pin_unlock = false;
+        // Enter busy state, disarm caret blink, and offload Argon2id KDF + disk I/O
+        // to the background executor so the UI stays responsive and never double-submits.
+        self.unlock_busy = true;
+        self.caret_blink.disarm();
+        cx.notify();
+
+        let vault_path = self.vault_path.clone();
+        let state_dir = self.state_dir.clone();
+        let input = self.master_input.clone();
+        let use_pin = self.use_pin_unlock && self.pin_configured;
+        let daemon_external = self.daemon_external;
+        let epoch = self.session_epoch;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let vault_exists = vault_path.exists();
+                    let expected_vname = vault_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Personal");
+                    let mut input = input;
+                    let mut pw = if use_pin && vault_exists {
+                        match verify_and_unwrap_pin(
+                            &state_dir,
+                            input.expose(),
+                            Some(expected_vname),
+                        ) {
+                            Ok(unwrapped) => {
+                                input.clear();
+                                unwrapped
+                            }
+                            Err(err) => {
+                                input.clear();
+                                let pin_still_configured =
+                                    quick_pin_status(&state_dir).configured;
+                                return Err((err, true, pin_still_configured));
+                            }
+                        }
+                    } else {
+                        input
+                    };
+
+                    // Always load if the vault file already exists; never silently overwrite!
+                    let loaded = if vault_exists {
+                        load_vault_file(&vault_path, &pw)
+                    } else {
+                        let name = vault_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Personal")
+                            .to_string();
+                        let mut v = Vault::new(name);
+                        v.path = Some(vault_path.clone());
+                        save_vault_file(&vault_path, &v, &pw, KdbxSaveOptions::default())
+                            .map(|()| v)
+                    };
+
+                    match loaded {
+                        Ok(v) => {
+                            let _ = LockState::mark_unlocked(&state_dir, &v.name, v.active_count());
+                            let lock_seq = LockState::load_from_dir(&state_dir).lock_seq;
+                            if daemon_external {
+                                let _ = send_secret_request(
+                                    &default_secret_socket_path(),
+                                    &SecretRequest::Unlock {
+                                        password: pw.clone(),
+                                    },
+                                );
+                            }
+                            let stamp = kdbx_file_stamp(&vault_path);
+                            Ok((v, pw, stamp, lock_seq))
+                        }
+                        Err(err) => {
+                            pw.clear();
+                            let pin_still_configured = quick_pin_status(&state_dir).configured;
+                            Err((err, false, pin_still_configured))
+                        }
                     }
-                    self.unlock_error = Some(err);
+                })
+                .await;
+
+            let _ = this.update(cx, |v, cx| {
+                v.unlock_busy = false;
+                if v.session_epoch != epoch {
+                    if let Ok((mut vault, mut pw, _, _)) = result {
+                        vault.zeroize_all();
+                        pw.clear();
+                    }
                     cx.notify();
                     return;
                 }
-            }
-        } else {
-            self.master_input.clone()
-        };
-        // Always load if the vault file already exists; never silently overwrite!
-        let res = if self.vault_path.exists() {
-            load_vault_file(&self.vault_path, &pw)
-        } else {
-            let name = self
-                .vault_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Personal")
-                .to_string();
-            let mut v = Vault::new(name);
-            v.path = Some(self.vault_path.clone());
-            save_vault_file(&self.vault_path, &v, &pw, KdbxSaveOptions::default()).map(|()| v)
-        };
-
-        match res {
-            Ok(v) => {
-                let first = v.entries.iter().find(|e| !e.deleted).map(VaultEntry::id_hex);
-                let _ = LockState::mark_unlocked(&self.state_dir, &v.name, v.active_count());
-                self.last_known_lock_seq = LockState::load_from_dir(&self.state_dir).lock_seq;
-                if self.daemon_external {
-                    let _ = send_secret_request(
-                        &default_secret_socket_path(),
-                        &SecretRequest::Unlock {
-                            password: pw.clone(),
-                        },
-                    );
+                match result {
+                    Ok((vault, pw, stamp, lock_seq)) => {
+                        v.session_epoch = v.session_epoch.wrapping_add(1);
+                        let first = vault
+                            .entries
+                            .iter()
+                            .find(|e| !e.deleted)
+                            .map(VaultEntry::id_hex);
+                        v.last_known_lock_seq = lock_seq;
+                        v.last_lock_check = Instant::now();
+                        v.vault = Some(vault);
+                        v.vault_file_stamp = stamp;
+                        v.master_password = Some(pw);
+                        v.master_input.clear();
+                        v.unlocked = true;
+                        v.selected_entry_id = first;
+                        v.active_field = ActiveField::None;
+                        v.now_unix = now_unix_secs();
+                        v.refresh_vault_discovery_cache();
+                        v.rebuild_menus();
+                        v.ensure_tick_timer(cx);
+                    }
+                    Err((err, from_pin, pin_still_configured)) => {
+                        if from_pin {
+                            v.master_input.clear();
+                            v.pin_configured = pin_still_configured;
+                            if !v.pin_configured {
+                                v.use_pin_unlock = false;
+                            }
+                        }
+                        v.unlock_error = Some(err);
+                        v.set_active_field(ActiveField::MasterPassword);
+                    }
                 }
-                self.vault = Some(v);
-                self.vault_file_stamp = kdbx_file_stamp(&self.vault_path);
-                self.master_password = Some(pw);
-                self.master_input.clear();
-                self.unlocked = true;
-                self.selected_entry_id = first;
-                self.active_field = ActiveField::None;
-                self.refresh_vault_discovery_cache();
-                self.rebuild_menus();
-            }
-            Err(err) => {
-                self.unlock_error = Some(err);
-            }
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn lock_vault(&mut self, cx: &mut Context<Self>) {
+        self.session_epoch = self.session_epoch.wrapping_add(1);
+        self.save_pending = false;
+        self.save_notify_pending = false;
+        self.pin_busy = false;
         if let Some(mut v) = self.vault.take() {
             v.zeroize_all();
         }
@@ -1048,6 +1335,7 @@ impl PasswordsView {
         }
         self.refresh_vault_discovery_cache();
         self.rebuild_menus();
+        self.ensure_tick_timer(cx);
         cx.notify();
     }
 
@@ -1068,70 +1356,162 @@ impl PasswordsView {
                 handle_vault_secret_request(self.vault.as_mut(), &vname, req);
             if mutated {
                 any_mutated = true;
-                self.persist_vault_if_writable();
             }
             let _ = reply_tx.send(resp);
         }
         if any_mutated {
+            self.persist_vault_if_writable(false, cx);
             self.rebuild_menus();
             cx.notify();
         }
     }
 
-    fn persist_vault_if_writable(&mut self) {
+    fn persist_vault_if_writable(&mut self, notify_on_success: bool, cx: &mut Context<Self>) {
         if self.demo_mode {
+            return;
+        }
+        if self.save_busy {
+            self.save_pending = true;
+            if notify_on_success {
+                self.save_notify_pending = true;
+            }
             return;
         }
         let Some(pw) = self.master_password.clone() else {
             return;
         };
-        let path = self
-            .vault
-            .as_ref()
-            .and_then(|v| v.path.clone())
+        let Some(vault_snapshot) = self.vault.clone() else {
+            return;
+        };
+        let path = vault_snapshot
+            .path
+            .clone()
             .unwrap_or_else(|| self.vault_path.clone());
-        // If renku-secretsd updated the KDBX 4 file externally (e.g. Calendar refreshed an OAuth
-        // token), merge newer RenkuOS Apps entries from disk before saving so no updates are lost.
-        let disk_stamp = kdbx_file_stamp(&path);
-        if disk_stamp.is_some()
-            && disk_stamp != self.vault_file_stamp
-            && let (Some(local_vault), Ok(mut disk_vault)) =
-                (self.vault.as_mut(), load_vault_file(&path, &pw))
-        {
-            for disk_entry in disk_vault.entries.iter().filter(|e| {
-                !e.deleted && e.vault_group == APP_GROUP_NAME
-            }) {
-                let tag = disk_entry.notes.lines().next();
-                if let Some(existing) = local_vault.entries.iter_mut().find(|e| {
-                    !e.deleted
-                        && e.vault_group == APP_GROUP_NAME
-                        && tag.is_some()
-                        && e.notes.lines().next() == tag
-                }) {
-                    if disk_entry.modified_unix > existing.modified_unix {
-                        *existing = disk_entry.clone();
+        let expected_stamp = self.vault_file_stamp;
+        let state_dir = self.state_dir.clone();
+        let epoch = self.session_epoch;
+
+        self.save_busy = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut vault_snapshot = vault_snapshot;
+                    let mut pw = pw;
+                    let mut merged_app_entries: Vec<VaultEntry> = Vec::new();
+                    // If renku-secretsd updated the KDBX 4 file externally (e.g. Calendar refreshed
+                    // an OAuth token), merge newer RenkuOS Apps entries from disk before saving.
+                    let disk_stamp = kdbx_file_stamp(&path);
+                    if disk_stamp.is_some()
+                        && disk_stamp != expected_stamp
+                        && let Ok(mut disk_vault) = load_vault_file(&path, &pw)
+                    {
+                        for disk_entry in disk_vault.entries.iter().filter(|e| {
+                            !e.deleted && e.vault_group == APP_GROUP_NAME
+                        }) {
+                            let tag = disk_entry.notes.lines().next();
+                            if let Some(existing) = vault_snapshot.entries.iter_mut().find(|e| {
+                                !e.deleted
+                                    && e.vault_group == APP_GROUP_NAME
+                                    && tag.is_some()
+                                    && e.notes.lines().next() == tag
+                            }) {
+                                if disk_entry.modified_unix > existing.modified_unix {
+                                    *existing = disk_entry.clone();
+                                    merged_app_entries.push(disk_entry.clone());
+                                }
+                            } else {
+                                vault_snapshot.ensure_group(APP_GROUP_NAME);
+                                vault_snapshot.add_entry(disk_entry.clone());
+                                merged_app_entries.push(disk_entry.clone());
+                            }
+                        }
+                        disk_vault.zeroize_all();
                     }
-                } else {
-                    local_vault.ensure_group(APP_GROUP_NAME);
-                    local_vault.add_entry(disk_entry.clone());
+
+                    // Preserve loaded KDF parameters so saving never downgrades a stronger vault.
+                    let opts = vault_snapshot.save_options.unwrap_or_default();
+                    let save_res = save_vault_file(&path, &vault_snapshot, &pw, opts);
+                    let out = match save_res {
+                        Ok(()) => {
+                            let new_stamp = kdbx_file_stamp(&path);
+                            let _ = LockState::mark_unlocked(
+                                &state_dir,
+                                &vault_snapshot.name,
+                                vault_snapshot.active_count(),
+                            );
+                            Ok((new_stamp, merged_app_entries))
+                        }
+                        Err(err) => {
+                            for e in &mut merged_app_entries {
+                                e.zeroize_secrets();
+                            }
+                            Err(err)
+                        }
+                    };
+                    vault_snapshot.zeroize_all();
+                    pw.clear();
+                    out
+                })
+                .await;
+
+            let _ = this.update(cx, |v, cx| {
+                v.save_busy = false;
+                if v.session_epoch != epoch || !v.unlocked {
+                    if let Ok((_, mut entries)) = result {
+                        for e in &mut entries {
+                            e.zeroize_secrets();
+                        }
+                    }
+                    cx.notify();
+                    return;
                 }
-            }
-            disk_vault.zeroize_all();
-        }
-        if let Some(vault) = self.vault.as_ref() {
-            // Preserve loaded KDF parameters so saving never downgrades a stronger vault
-            let opts = vault.save_options.unwrap_or_default();
-            match save_vault_file(&path, vault, &pw, opts) {
-                Ok(()) => {
-                    self.vault_file_stamp = kdbx_file_stamp(&path);
-                    let _ = LockState::mark_unlocked(&self.state_dir, &vault.name, vault.active_count());
+                match result {
+                    Ok((new_stamp, merged_entries)) => {
+                        v.vault_file_stamp = new_stamp;
+                        if let Some(local_vault) = v.vault.as_mut() {
+                            for disk_entry in merged_entries {
+                                let tag = disk_entry.notes.lines().next();
+                                if let Some(existing) =
+                                    local_vault.entries.iter_mut().find(|e| {
+                                        !e.deleted
+                                            && e.vault_group == APP_GROUP_NAME
+                                            && tag.is_some()
+                                            && e.notes.lines().next() == tag
+                                    })
+                                {
+                                    if disk_entry.modified_unix > existing.modified_unix {
+                                        *existing = disk_entry;
+                                    }
+                                } else {
+                                    local_vault.ensure_group(APP_GROUP_NAME);
+                                    local_vault.add_entry(disk_entry);
+                                }
+                            }
+                        }
+                        if notify_on_success {
+                            let msg = v.tr("Vault saved.").to_string();
+                            v.show_toast(msg);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = v.tr_fmt("Save error: {err}", &[("{err}", &err)]);
+                        v.show_toast(msg);
+                    }
                 }
-                Err(err) => {
-                    let msg = self.tr_fmt("Save error: {err}", &[("{err}", &err)]);
-                    self.show_toast(msg);
+                if v.save_pending {
+                    let notify_next = v.save_notify_pending;
+                    v.save_pending = false;
+                    v.save_notify_pending = false;
+                    v.persist_vault_if_writable(notify_next, cx);
                 }
-            }
-        }
+                v.ensure_tick_timer(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_new_item_modal(&mut self, cx: &mut Context<Self>) {
@@ -1249,8 +1629,9 @@ impl PasswordsView {
             self.selected_entry_id = Some(id);
         }
         self.close_modal();
-        self.persist_vault_if_writable();
+        self.persist_vault_if_writable(false, cx);
         self.rebuild_menus();
+        self.ensure_tick_timer(cx);
         cx.notify();
     }
 
@@ -1295,9 +1676,7 @@ impl PasswordsView {
         match cmd {
             PwCmd::NewItem => self.open_new_item_modal(cx),
             PwCmd::SaveVault => {
-                self.persist_vault_if_writable();
-                let msg = self.tr("Vault saved.").to_string();
-                self.show_toast(msg);
+                self.persist_vault_if_writable(true, cx);
                 cx.notify();
             }
             PwCmd::ExportSsh => self.export_selected_ssh_key(cx),
@@ -1319,6 +1698,7 @@ impl PasswordsView {
                 }
             }
             PwCmd::CopyTotp => {
+                self.now_unix = now_unix_secs();
                 if let Some(code) = self
                     .current_entry()
                     .and_then(VaultEntry::parsed_totp)
@@ -1360,9 +1740,10 @@ impl PasswordsView {
                             vault.soft_delete(&id);
                         }
                     }
-                    self.persist_vault_if_writable();
+                    self.persist_vault_if_writable(false, cx);
                     self.ensure_valid_selection();
                     self.rebuild_menus();
+                    self.ensure_tick_timer(cx);
                     cx.notify();
                 }
             }
@@ -1435,19 +1816,23 @@ impl PasswordsView {
             vault.purge_deleted(&entry_id);
         }
         self.close_modal();
-        self.persist_vault_if_writable();
+        self.persist_vault_if_writable(false, cx);
         self.ensure_valid_selection();
         self.rebuild_menus();
+        self.ensure_tick_timer(cx);
         cx.notify();
     }
 
     fn commit_quick_pin(&mut self, cx: &mut Context<Self>) {
+        if self.pin_busy {
+            return;
+        }
         if let Err(err) = validate_pin_format(self.pin_draft.expose()) {
             self.pin_error = Some(err);
             cx.notify();
             return;
         }
-        let Some(ref mp) = self.master_password else {
+        let Some(mp) = self.master_password.clone() else {
             self.pin_error = Some(self.tr("Master password cannot be empty.").to_string());
             cx.notify();
             return;
@@ -1456,25 +1841,58 @@ impl PasswordsView {
             .vault
             .as_ref()
             .map_or_else(|| self.settings.active_vault_name.clone(), |v| v.name.clone());
-        match save_quick_pin(
-            &self.state_dir,
-            &vname,
-            self.pin_draft.expose(),
-            mp,
-            PinWrapParams::default(),
-        ) {
-            Ok(()) => {
-                self.pin_configured = true;
-                self.close_modal();
-                let msg = self.tr("Quick PIN saved.").to_string();
-                self.show_toast(msg);
-                self.rebuild_menus();
-            }
-            Err(err) => {
-                self.pin_error = Some(err);
-            }
-        }
+        let state_dir = self.state_dir.clone();
+        let pin = self.pin_draft.clone();
+        let epoch = self.session_epoch;
+
+        self.pin_busy = true;
+        self.pin_error = None;
+        self.caret_blink.disarm();
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut pin = pin;
+                    let mut mp = mp;
+                    let out = save_quick_pin(
+                        &state_dir,
+                        &vname,
+                        pin.expose(),
+                        &mp,
+                        PinWrapParams::default(),
+                    );
+                    pin.clear();
+                    mp.clear();
+                    out
+                })
+                .await;
+
+            let _ = this.update(cx, |v, cx| {
+                v.pin_busy = false;
+                if v.session_epoch != epoch || !v.unlocked {
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(()) => {
+                        v.pin_configured = true;
+                        v.close_modal();
+                        let msg = v.tr("Quick PIN saved.").to_string();
+                        v.show_toast(msg);
+                        v.rebuild_menus();
+                        v.ensure_tick_timer(cx);
+                    }
+                    Err(err) => {
+                        v.pin_error = Some(err);
+                        v.set_active_field(ActiveField::QuickPinInput);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_audit_filter(&mut self, filter: AuditFilter, cx: &mut Context<Self>) {
@@ -1599,10 +2017,12 @@ impl PasswordsView {
 
     fn has_active_text_input(&self) -> bool {
         if !self.unlocked {
-            self.active_field == ActiveField::MasterPassword
+            !self.unlock_busy && self.active_field == ActiveField::MasterPassword
         } else {
             match self.modal {
-                ActiveModal::SetQuickPin => self.active_field == ActiveField::QuickPinInput,
+                ActiveModal::SetQuickPin => {
+                    !self.pin_busy && self.active_field == ActiveField::QuickPinInput
+                }
                 ActiveModal::EditItem { .. } => matches!(
                     self.active_field,
                     ActiveField::EditTitle
@@ -1622,6 +2042,11 @@ impl PasswordsView {
     }
 
     fn insert_into_active_field(&mut self, text: &str) {
+        if (self.active_field == ActiveField::MasterPassword && self.unlock_busy)
+            || (self.active_field == ActiveField::QuickPinInput && self.pin_busy)
+        {
+            return;
+        }
         self.caret_blink.reset();
         let mut clean = Zeroizing::new(String::with_capacity(text.len()));
         for c in text.chars() {
@@ -1635,7 +2060,7 @@ impl PasswordsView {
             ActiveField::MasterPassword => {
                 if self.use_pin_unlock && self.pin_configured && self.vault_exists_cached {
                     for c in clean.chars().filter(char::is_ascii_digit) {
-                        if self.master_input.len() < 8 {
+                        if self.master_input.expose().chars().count() < 8 {
                             let mut buf = [0u8; 4];
                             self.master_input.push_str(c.encode_utf8(&mut buf));
                         }
@@ -1653,7 +2078,7 @@ impl PasswordsView {
             ActiveField::EditNotes => self.draft.notes.push_str(&clean),
             ActiveField::QuickPinInput => {
                 for c in clean.chars().filter(char::is_ascii_digit) {
-                    if self.pin_draft.len() < 8 {
+                    if self.pin_draft.expose().chars().count() < 8 {
                         let mut buf = [0u8; 4];
                         self.pin_draft.push_str(c.encode_utf8(&mut buf));
                     }
@@ -1663,6 +2088,11 @@ impl PasswordsView {
     }
 
     fn backspace_active_field(&mut self) {
+        if (self.active_field == ActiveField::MasterPassword && self.unlock_busy)
+            || (self.active_field == ActiveField::QuickPinInput && self.pin_busy)
+        {
+            return;
+        }
         self.caret_blink.reset();
         match self.active_field {
             ActiveField::None => {}
@@ -1791,6 +2221,7 @@ impl Render for PasswordsView {
         let caret_active = self.has_active_text_input();
         self.caret_blink.ensure(caret_active, cx);
         let caret_visible = caret_active && self.caret_blink.is_visible();
+        self.ensure_tick_timer(cx);
 
         // 1. Native Haiku Menu Bar (`File | Edit | Vault | View`)
         let entity = cx.entity().clone();
@@ -1827,25 +2258,22 @@ impl Render for PasswordsView {
             },
         );
 
-        // 2. Icon-free Top Toolbar
-        let search_focused = self.unlocked && self.active_field == ActiveField::Search;
+        // 2. Icon-free Top Toolbar (omit unlocked-only controls on the locked screen)
+        let show_controls = self.show_unlocked_toolbar_controls();
+        let search_focused = show_controls && self.active_field == ActiveField::Search;
         let search_box = div()
             .id("pw-search-box")
             .w(px(s(264.0)))
             .h(px(s(28.0)))
             .px(px(s(9.0)))
             .rounded(px(6.0))
-            .bg(rgb(if self.unlocked {
-                bg_card
-            } else {
-                lerp_color(bg_toolbar, bg_card, 0.35)
-            }))
+            .bg(rgb(bg_card))
             .border_1()
             .border_color(rgb(if search_focused { accent_blue } else { border }))
             .flex()
             .items_center()
             .gap(px(6.0))
-            .when(self.unlocked, |d| d.cursor_text())
+            .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _w, cx| {
@@ -1867,7 +2295,7 @@ impl Render for PasswordsView {
                 search_focused,
                 search_focused && caret_visible,
                 font_sz,
-                if !self.unlocked { muted } else { fg },
+                fg,
                 muted,
             ));
 
@@ -1896,60 +2324,67 @@ impl Render for PasswordsView {
             .flex()
             .items_center()
             .justify_between()
-            .child(search_box)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .when(show_controls, |d| d.child(search_box)),
+            )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(s(8.0)))
-                    .child(
-                        div()
-                            .id("pw-btn-new")
-                            .h(px(s(28.0)))
-                            .px(px(s(12.0)))
-                            .rounded(px(6.0))
-                            .bg(rgb(if self.unlocked { accent_blue } else { border }))
-                            .flex()
-                            .items_center()
-                            .text_size(px(font_sz))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if self.unlocked { 0xFFFFFF } else { muted }))
-                            .when(self.unlocked, |d| d.cursor_pointer())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _w, cx| {
-                                    if this.unlocked {
-                                        this.dispatch_cmd(PwCmd::NewItem, cx);
-                                    }
-                                }),
-                            )
-                            .child(self.tr("+ New Item").to_string()),
-                    )
-                    .child(
-                        div()
-                            .id("pw-btn-gen")
-                            .h(px(s(28.0)))
-                            .px(px(s(11.0)))
-                            .rounded(px(6.0))
-                            .bg(rgb(bg_card))
-                            .border_1()
-                            .border_color(rgb(border))
-                            .flex()
-                            .items_center()
-                            .text_size(px(font_sz))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(if self.unlocked { fg } else { muted }))
-                            .when(self.unlocked, |d| d.cursor_pointer())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _w, cx| {
-                                    if this.unlocked {
-                                        this.dispatch_cmd(PwCmd::OpenGenerator, cx);
-                                    }
-                                }),
-                            )
-                            .child(self.tr("Generate").to_string()),
-                    )
+                    .when(show_controls, |d| {
+                        d.child(
+                            div()
+                                .id("pw-btn-new")
+                                .h(px(s(28.0)))
+                                .px(px(s(12.0)))
+                                .rounded(px(6.0))
+                                .bg(rgb(accent_blue))
+                                .flex()
+                                .items_center()
+                                .text_size(px(font_sz))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _w, cx| {
+                                        if this.unlocked {
+                                            this.dispatch_cmd(PwCmd::NewItem, cx);
+                                        }
+                                    }),
+                                )
+                                .child(self.tr("+ New Item").to_string()),
+                        )
+                        .child(
+                            div()
+                                .id("pw-btn-gen")
+                                .h(px(s(28.0)))
+                                .px(px(s(11.0)))
+                                .rounded(px(6.0))
+                                .bg(rgb(bg_card))
+                                .border_1()
+                                .border_color(rgb(border))
+                                .flex()
+                                .items_center()
+                                .text_size(px(font_sz))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(fg))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _w, cx| {
+                                        if this.unlocked {
+                                            this.dispatch_cmd(PwCmd::OpenGenerator, cx);
+                                        }
+                                    }),
+                                )
+                                .child(self.tr("Generate").to_string()),
+                        )
+                    })
                     .child(
                         div()
                             .h(px(s(26.0)))
@@ -1978,31 +2413,33 @@ impl Render for PasswordsView {
                                     }),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("pw-btn-lock")
-                            .h(px(s(28.0)))
-                            .px(px(s(11.0)))
-                            .rounded(px(6.0))
-                            .bg(rgb(bg_card))
-                            .border_1()
-                            .border_color(rgb(border))
-                            .flex()
-                            .items_center()
-                            .text_size(px(font_sz))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(if self.unlocked { fg } else { muted }))
-                            .when(self.unlocked, |d| d.cursor_pointer())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _w, cx| {
-                                    if this.unlocked {
-                                        this.dispatch_cmd(PwCmd::LockVault, cx);
-                                    }
-                                }),
-                            )
-                            .child(self.tr("Lock").to_string()),
-                    ),
+                    .when(show_controls, |d| {
+                        d.child(
+                            div()
+                                .id("pw-btn-lock")
+                                .h(px(s(28.0)))
+                                .px(px(s(11.0)))
+                                .rounded(px(6.0))
+                                .bg(rgb(bg_card))
+                                .border_1()
+                                .border_color(rgb(border))
+                                .flex()
+                                .items_center()
+                                .text_size(px(font_sz))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(fg))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _w, cx| {
+                                        if this.unlocked {
+                                            this.dispatch_cmd(PwCmd::LockVault, cx);
+                                        }
+                                    }),
+                                )
+                                .child(self.tr("Lock").to_string()),
+                        )
+                    }),
             );
 
         // 3. Three-Pane Body (or clean centered Unlock screen when locked — no hollow 0-count panes)
@@ -2082,7 +2519,9 @@ impl Render for PasswordsView {
         } else {
             self.tr("items")
         };
-        let clip_status = if let Some((ref msg, _)) = self.toast_msg {
+        let clip_status = if self.save_busy {
+            self.tr("Saving…").to_string()
+        } else if let Some((ref msg, _)) = self.toast_msg {
             msg.clone()
         } else if let Some(ref ct) = self.clipboard_timer {
             let rem = ct
@@ -2965,7 +3404,7 @@ impl PasswordsView {
             } else if self.reveal_password {
                 entry.password.expose().to_string()
             } else {
-                "•".repeat(entry.password.len().clamp(8, 18))
+                masked_bullets_clamped(&entry.password, 8, 18)
             };
             card1 = card1.child(div().h(px(1.0)).mx(px(s(16.0))).bg(rgb(hairline))).child(
                 div()
@@ -3170,7 +3609,7 @@ impl PasswordsView {
             let tok_disp = if self.reveal_api_token {
                 entry.api_token.expose().to_string()
             } else {
-                "•".repeat(entry.api_token.len().clamp(10, 20))
+                masked_bullets_clamped(&entry.api_token, 10, 20)
             };
             card1 = card1.child(div().h(px(1.0)).mx(px(s(16.0))).bg(rgb(hairline))).child(
                 div()
@@ -3458,10 +3897,29 @@ impl PasswordsView {
         let master_masked = if self.master_input.is_empty() {
             None
         } else {
-            Some("•".repeat(self.master_input.len()))
+            Some(masked_bullets(&self.master_input))
         };
-        let master_focused = self.active_field == ActiveField::MasterPassword;
+        let master_focused = !self.unlock_busy && self.active_field == ActiveField::MasterPassword;
         let master_caret_visible = master_focused && self.caret_blink.is_visible();
+        let heading = self.unlock_heading().to_string();
+        let subtitle = if vault_exists {
+            self.tr("Enter your master password to unlock your vault.")
+                .to_string()
+        } else {
+            self.tr("Choose a master password to protect your new vault.")
+                .to_string()
+        };
+        let primary_label = if self.unlock_busy {
+            if vault_exists {
+                self.tr("Unlocking…").to_string()
+            } else {
+                self.tr("Saving…").to_string()
+            }
+        } else if vault_exists {
+            self.tr("Unlock").to_string()
+        } else {
+            self.tr("Create Vault").to_string()
+        };
 
         let mut card = div()
             .w(px(s(380.0)))
@@ -3484,13 +3942,13 @@ impl PasswordsView {
                     .text_size(px(title_sz))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(fg))
-                    .child(self.tr("Unlock Passwords").to_string()),
+                    .child(heading),
             )
             .child(
                 div()
                     .text_size(px(small_sz))
                     .text_color(rgb(muted))
-                    .child(self.tr("Enter your master password to decrypt your KDBX 4 vault.").to_string()),
+                    .child(subtitle),
             )
             .child(
                 div()
@@ -3518,10 +3976,13 @@ impl PasswordsView {
                     }))
                     .flex()
                     .items_center()
-                    .cursor_text()
+                    .when(!self.unlock_busy, |d| d.cursor_text())
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _ev, _w, cx| {
+                            if this.unlock_busy {
+                                return;
+                            }
                             this.set_active_field(ActiveField::MasterPassword);
                             cx.notify();
                         }),
@@ -3537,7 +3998,7 @@ impl PasswordsView {
                     )),
             );
 
-        if self.pin_configured && vault_exists {
+        if self.pin_configured && vault_exists && !self.unlock_busy {
             let toggle_text = if pin_mode {
                 self.tr("Use Master Password").to_string()
             } else {
@@ -3557,6 +4018,9 @@ impl PasswordsView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _w, cx| {
+                                    if this.unlock_busy {
+                                        return;
+                                    }
                                     this.use_pin_unlock = !this.use_pin_unlock;
                                     this.master_input.clear();
                                     this.unlock_error = None;
@@ -3594,25 +4058,21 @@ impl PasswordsView {
                         .flex_1()
                         .h(px(s(32.0)))
                         .rounded(px(7.0))
-                        .bg(rgb(accent_blue))
+                        .bg(rgb(if self.unlock_busy { border } else { accent_blue }))
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_size(px(font_sz))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xFFFFFF))
-                        .cursor_pointer()
+                        .text_color(rgb(if self.unlock_busy { muted } else { 0xFFFFFF }))
+                        .when(!self.unlock_busy, |d| d.cursor_pointer())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, _w, cx| {
                                 this.unlock_vault(cx);
                             }),
                         )
-                        .child(if vault_exists {
-                            self.tr("Unlock").to_string()
-                        } else {
-                            self.tr("Create Vault").to_string()
-                        }),
+                        .child(primary_label),
                 ),
         );
 
@@ -3650,14 +4110,7 @@ impl PasswordsView {
                 } else {
                     evaluate_strength(self.gen_preview.expose())
                 };
-                let bits_str = format!("{:.0}", st.entropy_bits);
-                let strength_line = self.tr_fmt(
-                    "{strength} · {bits} bits entropy",
-                    &[
-                        ("{strength}", self.tr(st.level.label_key())),
-                        ("{bits}", &bits_str),
-                    ],
-                );
+                let strength_line = self.tr(st.level.label_key()).to_string();
                 let chip_bg = lerp_color(bg_card, border, 0.28);
                 let controls = if !self.gen_passphrase_mode {
                     let cur_len = self.gen_pw_opts.length;
@@ -4298,7 +4751,7 @@ impl PasswordsView {
                     if self.reveal_edit_secrets || sec.is_empty() {
                         sec.expose().to_string()
                     } else {
-                        "•".repeat(sec.len().clamp(1, 24))
+                        masked_bullets_clamped(sec, 1, 24)
                     }
                 };
                 let caret_visible = self.caret_blink.is_visible();
@@ -4451,7 +4904,7 @@ impl PasswordsView {
                 }
 
                 let totp_label = self.tr_fmt(
-                    "{label} (otpauth:// or Base32)",
+                    "{label} (Secret key or setup link)",
                     &[("{label}", self.tr("Verification Code"))],
                 );
                 div()
@@ -4752,9 +5205,9 @@ impl PasswordsView {
                 let masked_pin = if self.pin_draft.is_empty() {
                     None
                 } else {
-                    Some("•".repeat(self.pin_draft.len()))
+                    Some(masked_bullets(&self.pin_draft))
                 };
-                let pin_focused = self.active_field == ActiveField::QuickPinInput;
+                let pin_focused = !self.pin_busy && self.active_field == ActiveField::QuickPinInput;
                 let caret_visible = self.caret_blink.is_visible();
                 div()
                     .w(px(s(400.0)))
@@ -4845,20 +5298,32 @@ impl PasswordsView {
                                     .h(px(s(28.0)))
                                     .px(px(s(14.0)))
                                     .rounded(px(6.0))
-                                    .bg(rgb(accent_blue))
+                                    .bg(rgb(if self.pin_busy {
+                                        border
+                                    } else {
+                                        accent_blue
+                                    }))
                                     .flex()
                                     .items_center()
                                     .text_size(px(small_sz))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .cursor_pointer()
+                                    .text_color(rgb(if self.pin_busy {
+                                        muted
+                                    } else {
+                                        0xFFFFFF
+                                    }))
+                                    .when(!self.pin_busy, |d| d.cursor_pointer())
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _ev, _w, cx| {
                                             this.commit_quick_pin(cx);
                                         }),
                                     )
-                                    .child(self.tr("Save").to_string()),
+                                    .child(if self.pin_busy {
+                                        self.tr("Saving…").to_string()
+                                    } else {
+                                        self.tr("Save").to_string()
+                                    }),
                             ),
                     )
             }
@@ -5125,11 +5590,45 @@ mod tests {
         assert_eq!(actions[9], E2eAction::Marker("/tmp/m1".to_string()));
     }
 
+    async fn wait_not_busy(
+        handle: gpui::WindowHandle<PasswordsView>,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        for _ in 0..400 {
+            let busy = handle
+                .update(cx, |v, _, _| v.unlock_busy || v.save_busy || v.pin_busy)
+                .unwrap_or(false);
+            if !busy {
+                return;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(5))
+                .await;
+        }
+        panic!("timed out waiting for async KDF unlock/save to complete");
+    }
+
+    #[test]
+    fn utf8_password_bullets_count_chars_not_bytes() {
+        // "é🔑あ" has 3 Unicode chars (2 + 4 + 3 = 9 UTF-8 bytes).
+        let multi = SecretString::new("é🔑あ");
+        assert_eq!(multi.len(), 9);
+        assert_eq!(masked_bullets(&multi), "•••");
+        assert_eq!(masked_bullets(&multi).chars().count(), 3);
+        assert_eq!(masked_bullets_clamped(&multi, 1, 24), "•••");
+        assert_eq!(masked_bullets_clamped(&multi, 8, 18).chars().count(), 8);
+
+        let long_utf8 = SecretString::new("é".repeat(30));
+        assert_eq!(long_utf8.len(), 60);
+        assert_eq!(masked_bullets(&long_utf8).chars().count(), 30);
+        assert_eq!(masked_bullets_clamped(&long_utf8, 8, 18).chars().count(), 18);
+    }
+
     #[test]
     fn locked_toolbar_guard_and_unlock_lock_lifecycle() {
         let (tmp, vault_path, master) = create_test_kdbx_vault("locked_guard");
         let state_dir = tmp.join("state");
-        let platform = RenkuPlatform::new_headless_software(2);
+        let platform = RenkuPlatform::new_headless_software(120);
         let passed = Rc::new(Cell::new(false));
         let passed_app = passed.clone();
 
@@ -5137,6 +5636,7 @@ mod tests {
             let bounds = Bounds::centered(None, size(px(1040.0), px(640.0)), cx);
             let cfg = PasswordsLaunchConfig {
                 vault_path: Some(vault_path),
+                secret_socket_path: Some(state_dir.join("secrets.sock")),
                 settings_dir: Some(state_dir),
                 e2e_actions_path: None,
                 demo_mode: false,
@@ -5190,24 +5690,39 @@ mod tests {
                     );
                 });
 
-                // Wrong password produces unlock_error
+                // Wrong password produces unlock_error asynchronously & re-arms caret blink
                 for ch in "wrong".chars() {
                     dispatch(cx, key_char(&ch.to_string()));
                 }
                 dispatch(cx, key_down("enter"));
+                // Immediately after submit, busy state disarms caret blink & blocks double-submit
+                let _ = handle.update(cx, |view, _, cx| {
+                    if view.unlock_busy {
+                        assert!(!view.has_active_text_input());
+                        assert!(!view.caret_blink.is_timer_armed());
+                        // Double-submit while busy is a no-op
+                        view.unlock_vault(cx);
+                    }
+                });
+                wait_not_busy(handle, cx).await;
                 let _ = handle.update(cx, |view, _, _| {
                     assert!(!view.unlocked);
+                    assert!(!view.unlock_busy);
                     assert!(view.unlock_error.is_some());
+                    assert_eq!(view.active_field, ActiveField::MasterPassword);
+                    assert!(view.has_active_text_input());
                     view.master_input.clear();
                 });
 
-                // Valid master password unlocks real KDBX 4 vault
+                // Valid master password unlocks real KDBX 4 vault asynchronously
                 for ch in master_str.chars() {
                     dispatch(cx, key_char(&ch.to_string()));
                 }
                 dispatch(cx, key_down("enter"));
+                wait_not_busy(handle, cx).await;
                 let _ = handle.update(cx, |view, _, _| {
                     assert!(view.unlocked);
+                    assert!(!view.unlock_busy);
                     assert!(view.unlock_error.is_none());
                     assert_eq!(view.vault.as_ref().unwrap().active_count(), 4);
                 });
@@ -5250,7 +5765,7 @@ mod tests {
         let state_dir = tmp.join("state");
         let vault_path_verify = vault_path.clone();
         let master_verify = master.clone();
-        let platform = RenkuPlatform::new_headless_software(2);
+        let platform = RenkuPlatform::new_headless_software(120);
         let passed = Rc::new(Cell::new(false));
         let passed_app = passed.clone();
 
@@ -5258,6 +5773,7 @@ mod tests {
             let bounds = Bounds::centered(None, size(px(1040.0), px(640.0)), cx);
             let cfg = PasswordsLaunchConfig {
                 vault_path: Some(vault_path),
+                secret_socket_path: Some(state_dir.join("secrets.sock")),
                 settings_dir: Some(state_dir),
                 e2e_actions_path: None,
                 demo_mode: false,
@@ -5297,6 +5813,7 @@ mod tests {
                     view.master_input = master_pw;
                     view.unlock_vault(cx);
                 });
+                wait_not_busy(handle, cx).await;
                 draw(cx);
 
                 // 1. Open New Item via Alt+N -> verify "New Item" title & empty title validation toast
@@ -5371,6 +5888,7 @@ mod tests {
 
                 // Save New Item via Enter
                 dispatch(cx, key_down("enter"));
+                wait_not_busy(handle, cx).await;
                 draw(cx);
                 let created_id = handle
                     .update(cx, |view, _, _| {
@@ -5474,6 +5992,7 @@ mod tests {
                 dispatch(cx, mouse_down(MouseButton::Left, 955.0, 108.0));
                 draw(cx);
                 dispatch(cx, key_down("enter"));
+                wait_not_busy(handle, cx).await;
                 draw(cx);
                 let _ = handle.update(cx, |view, _, _| {
                     assert_eq!(view.modal, ActiveModal::None);
@@ -5499,7 +6018,7 @@ mod tests {
     fn filters_category_tiles_vault_groups_search_paste_and_shortcut_guards() {
         let (tmp, vault_path, master) = create_test_kdbx_vault("filters_search");
         let state_dir = tmp.join("state");
-        let platform = RenkuPlatform::new_headless_software(2);
+        let platform = RenkuPlatform::new_headless_software(120);
         let passed = Rc::new(Cell::new(false));
         let passed_app = passed.clone();
 
@@ -5507,6 +6026,7 @@ mod tests {
             let bounds = Bounds::centered(None, size(px(1040.0), px(640.0)), cx);
             let cfg = PasswordsLaunchConfig {
                 vault_path: Some(vault_path),
+                secret_socket_path: Some(state_dir.join("secrets.sock")),
                 settings_dir: Some(state_dir),
                 e2e_actions_path: None,
                 demo_mode: false,
@@ -5546,6 +6066,7 @@ mod tests {
                     view.master_input = master_pw;
                     view.unlock_vault(cx);
                 });
+                wait_not_busy(handle, cx).await;
                 draw(cx);
 
                 // Category tiles via mouse clicks: 2FA, SSH, API, All
@@ -5649,7 +6170,7 @@ mod tests {
     fn inspector_copy_eye_toggles_generator_audit_jump_and_context_menu() {
         let (tmp, vault_path, master) = create_test_kdbx_vault("inspector_modals");
         let state_dir = tmp.join("state");
-        let platform = RenkuPlatform::new_headless_software(2);
+        let platform = RenkuPlatform::new_headless_software(120);
         let passed = Rc::new(Cell::new(false));
         let passed_app = passed.clone();
 
@@ -5657,6 +6178,7 @@ mod tests {
             let bounds = Bounds::centered(None, size(px(1040.0), px(640.0)), cx);
             let cfg = PasswordsLaunchConfig {
                 vault_path: Some(vault_path),
+                secret_socket_path: Some(state_dir.join("secrets.sock")),
                 settings_dir: Some(state_dir),
                 e2e_actions_path: None,
                 demo_mode: false,
@@ -5700,6 +6222,7 @@ mod tests {
                     view.master_input = master_pw;
                     view.unlock_vault(cx);
                 });
+                wait_not_busy(handle, cx).await;
                 draw(cx);
 
                 // 1. Inspector Copy buttons & Eye toggle on GitHub
@@ -5902,6 +6425,7 @@ mod tests {
         let cfg = PasswordsLaunchConfig {
             vault_path: Some(tmp.join("test.kdbx")),
             settings_dir: Some(tmp.join("settings")),
+            secret_socket_path: Some(tmp.join("secrets.sock")),
             e2e_actions_path: None,
             demo_mode: false,
             start_locked: true,
@@ -5970,6 +6494,142 @@ mod tests {
                 let _ = handle.update(cx, |view, _, _| {
                     assert!(!view.has_active_text_input());
                     assert!(!view.caret_blink.is_timer_armed());
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn locked_create_vault_heading_hidden_toolbar_and_non_repainting_idle_tick() {
+        let (tmp, vault_path, master) = create_test_kdbx_vault("idle_tick_and_locked_ux");
+        let missing_vault_path = tmp.join("BrandNewVault.kdbx");
+        let state_dir = tmp.join("state");
+        let state_dir_ext = state_dir.clone();
+        let platform = RenkuPlatform::new_headless_software(120);
+        let passed = Rc::new(Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1040.0), px(640.0)), cx);
+            // 1. Open with a non-existent vault path -> must show "Create Vault" heading & hide toolbar controls.
+            let missing_cfg = PasswordsLaunchConfig {
+                vault_path: Some(missing_vault_path),
+                settings_dir: Some(state_dir.clone()),
+                secret_socket_path: Some(state_dir.join("missing.sock")),
+                e2e_actions_path: None,
+                demo_mode: false,
+                start_locked: true,
+            };
+            let existing_cfg = PasswordsLaunchConfig {
+                vault_path: Some(vault_path),
+                secret_socket_path: Some(state_dir.join("existing.sock")),
+                settings_dir: Some(state_dir),
+                e2e_actions_path: None,
+                demo_mode: false,
+                start_locked: true,
+            };
+            let open_missing = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| PasswordsView::new(theme, catalog, missing_cfg, window, cx))
+                },
+            );
+            let open_existing = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| PasswordsView::new(theme, catalog, existing_cfg, window, cx))
+                },
+            );
+
+            let passed_win = passed_app.clone();
+            let master_pw = master.clone();
+            cx.spawn(async move |cx| {
+                let h_missing = open_missing.await.unwrap();
+                let h_existing = open_existing.await.unwrap();
+
+                // Non-existent vault: heading matches "Create Vault" button, toolbar controls hidden, 0 Hz idle tick.
+                let _ = h_missing.update(cx, |view, _, cx| {
+                    assert!(!view.vault_exists_cached);
+                    assert_eq!(view.unlock_heading(), "Create Vault");
+                    assert!(!view.show_unlocked_toolbar_controls());
+                    assert_eq!(view.next_tick_delay(), None);
+                    assert!(!view.on_tick(cx), "locked idle tick must not repaint");
+                });
+
+                // Existing vault: heading is "Unlock Passwords", toolbar controls hidden, 0 Hz idle tick.
+                let _ = h_existing.update(cx, |view, _, cx| {
+                    assert!(view.vault_exists_cached);
+                    assert_eq!(view.unlock_heading(), "Unlock Passwords");
+                    assert!(!view.show_unlocked_toolbar_controls());
+                    assert_eq!(view.next_tick_delay(), None);
+                    assert!(!view.on_tick(cx), "locked idle tick must not repaint");
+                    view.master_input = master_pw;
+                    view.unlock_vault(cx);
+                });
+                wait_not_busy(h_existing, cx).await;
+
+                // Unlocked with GitHub (has TOTP) selected -> 1s tick active, toolbar controls visible.
+                let _ = h_existing.update(cx, |view, _, _| {
+                    assert!(view.unlocked);
+                    assert!(view.show_unlocked_toolbar_controls());
+                    assert!(view.has_live_totp_visible());
+                    assert_eq!(view.next_tick_delay(), Some(Duration::from_secs(1)));
+                });
+
+                // Switch to Cloudflare (no TOTP, no clipboard timer, no toast) -> coarse 3s check, ZERO repaints on tick!
+                let _ = h_existing.update(cx, |view, _, cx| {
+                    let cf_id = view
+                        .vault
+                        .as_ref()
+                        .unwrap()
+                        .entries
+                        .iter()
+                        .find(|e| e.title == "Cloudflare")
+                        .map(VaultEntry::id_hex)
+                        .unwrap();
+                    view.selected_entry_id = Some(cf_id);
+                    view.toast_msg = None;
+                    view.clipboard_timer = None;
+                    assert!(!view.has_live_totp_visible());
+                    assert_eq!(view.next_tick_delay(), Some(COARSE_LOCK_CHECK_INTERVAL));
+                    assert!(
+                        !view.on_tick(cx),
+                        "unlocked idle tick without TOTP or clipboard timer must not repaint"
+                    );
+                    // Even when the coarse lock-check interval elapses with no external lock, still no repaint!
+                    view.last_lock_check = Instant::now() - COARSE_LOCK_CHECK_INTERVAL - Duration::from_secs(1);
+                    assert!(
+                        !view.on_tick(cx),
+                        "coarse lock check with unchanged lock_state must not repaint"
+                    );
+                });
+
+                // External quick-lock request IS honored on the next coarse check and triggers repaint to locked screen.
+                LockState::request_lock(&state_dir_ext).unwrap();
+                let _ = h_existing.update(cx, |view, _, cx| {
+                    view.last_lock_check = Instant::now() - COARSE_LOCK_CHECK_INTERVAL - Duration::from_secs(1);
+                    assert!(view.on_tick(cx), "external lock request must lock and repaint");
+                    assert!(!view.unlocked);
+                    assert_eq!(view.next_tick_delay(), None);
                 });
 
                 passed_win.set(true);

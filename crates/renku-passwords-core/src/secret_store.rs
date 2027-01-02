@@ -689,15 +689,36 @@ fn write_response_line(stream: &mut UnixStream, resp: &SecretResponse) {
 /// Non-blocking channel bridge used by the `Passwords` GUI.
 pub struct SecretStoreBridge {
     socket_path: PathBuf,
+    socket_inode: Option<(u64, u64)>,
     stop: Arc<AtomicBool>,
     rx: Receiver<(SecretRequest, Sender<SecretResponse>)>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
+fn path_dev_ino(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
 impl SecretStoreBridge {
     /// Spawns a background Unix-socket listener forwarding requests over an `mpsc` channel.
     pub fn start(socket_path: PathBuf) -> Result<Self, String> {
+        Self::start_with_wake(socket_path, || {})
+    }
+
+    /// Spawns an event-driven (blocking `accept()`, 0 Hz idle) background Unix-socket
+    /// listener that forwards requests over an `mpsc` channel and invokes `on_request`
+    /// immediately whenever a request is queued so the UI wakes without polling.
+    pub fn start_with_wake(
+        socket_path: PathBuf,
+        on_request: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
         let (listener, session_token) = bind_private_unix_listener(&socket_path)?;
+        let socket_inode = path_dev_ino(&socket_path);
+        // Blocking accept keeps the listener thread at 0 Hz when idle; Drop unblocks it
+        // cleanly by setting `stop` and connecting once to `socket_path` (when still owned).
+        let _ = listener.set_nonblocking(false);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let (tx, rx) = mpsc::channel::<(SecretRequest, Sender<SecretResponse>)>();
@@ -707,6 +728,9 @@ impl SecretStoreBridge {
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
                         let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
@@ -714,6 +738,7 @@ impl SecretStoreBridge {
                             Ok(req) => {
                                 let (rtx, rrx) = mpsc::channel();
                                 if tx.send((req, rtx)).is_ok() {
+                                    on_request();
                                     rrx.recv_timeout(IPC_IO_TIMEOUT).unwrap_or_else(|_| {
                                         SecretResponse::err("Passwords GUI timed out")
                                     })
@@ -725,6 +750,7 @@ impl SecretStoreBridge {
                         };
                         write_response_line(&mut stream, &resp);
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(25));
                     }
@@ -736,6 +762,7 @@ impl SecretStoreBridge {
 
         Ok(Self {
             socket_path,
+            socket_inode,
             stop,
             rx,
             handle: Some(handle),
@@ -750,10 +777,20 @@ impl SecretStoreBridge {
 impl Drop for SecretStoreBridge {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        // Only connect, join, and clean up if `socket_path` still points to the exact
+        // socket inode we bound — avoids deleting another instance's socket or hanging
+        // forever in `join()` if our socket file was externally replaced/unlinked.
+        let still_ours =
+            self.socket_inode.is_some() && path_dev_ino(&self.socket_path) == self.socket_inode;
+        if still_ours {
+            let _ = UnixStream::connect(&self.socket_path);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            cleanup_socket_and_token(&self.socket_path);
+        } else {
+            let _ = self.handle.take();
         }
-        cleanup_socket_and_token(&self.socket_path);
     }
 }
 
@@ -1574,6 +1611,57 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_store_bridge_wakes_callback_on_ipc_and_drops_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "renku_pw_bridge_wake_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        ensure_private_dir(&dir).unwrap();
+        let sock_path = dir.join("bridge.sock");
+
+        let woken = Arc::new(AtomicBool::new(false));
+        let woken_cb = Arc::clone(&woken);
+        let bridge = SecretStoreBridge::start_with_wake(sock_path.clone(), move || {
+            woken_cb.store(true, Ordering::Release);
+        })
+        .expect("bridge start");
+
+        // No requests sent yet -> callback has not fired.
+        assert!(!woken.load(Ordering::Acquire));
+
+        let client_sock = sock_path.clone();
+        let client = thread::spawn(move || {
+            send_secret_request(&client_sock, &SecretRequest::Status)
+        });
+
+        let start = Instant::now();
+        while !woken.load(Ordering::Acquire) {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "bridge wake callback did not fire"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let (req, reply_tx) = bridge.try_recv().expect("queued request after wake");
+        let (resp, mutated) = handle_vault_secret_request(None, "Personal", req);
+        assert!(!mutated);
+        reply_tx.send(resp).unwrap();
+
+        let got = client.join().unwrap().unwrap();
+        assert!(got.ok && !got.unlocked && got.vault == "Personal");
+
+        // Drop must immediately unblock blocking accept() and clean up socket + token.
+        let drop_start = Instant::now();
+        drop(bridge);
+        assert!(drop_start.elapsed() < Duration::from_secs(2));
+        assert!(!sock_path.exists());
+        assert!(!socket_token_path(&sock_path).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

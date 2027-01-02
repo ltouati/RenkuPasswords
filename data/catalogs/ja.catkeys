@@ -60,7 +60,11 @@ Weak Passwords	Passwords		弱いパスワード
 Reused Passwords	Passwords		重複パスワード
 Missing 2FA	Passwords		2FA未設定
 Unlock Passwords	Passwords		パスワードをロック解除
-Enter your master password to decrypt your KDBX 4 vault.	Passwords		マスターパスワードを入力してKDBX 4ボールトを復号します。
+Enter your master password to unlock your vault.	Passwords		マスターパスワードを入力してボールトのロックを解除します。
+Choose a master password to protect your new vault.	Passwords		新しいボールトを保護するマスターパスワードを設定してください。
+Unlocking…	Passwords		ロック解除中…
+Saving…	Passwords		保存中…
+Starting…	Passwords		起動中…
 Master Password	Passwords		マスターパスワード
 Unlock	Passwords		ロック解除
 Create Vault	Passwords		ボールトを作成
@@ -80,8 +84,7 @@ Vault saved.	Passwords		ボールトを保存しました。
 Generated Ed25519 SSH keypair.	Passwords		Ed25519 SSH鍵ペアを生成しました。
 {vault} ({n} vault)	Passwords		{vault} ({n}個のボールト)
 {vault} ({n} vaults)	Passwords		{vault} ({n}個のボールト)
-{strength} · {bits} bits entropy	Passwords		{strength} · {bits}ビットのエントロピー
-{label} (otpauth:// or Base32)	Passwords		{label} (otpauth:// または Base32)
+{label} (Secret key or setup link)	Passwords		{label}（シークレットキーまたは設定リンク）
 just now	Passwords		たった今
 {n} min ago	Passwords		{n}分前
 1 hour ago	Passwords		1時間前
@@ -89,7 +92,7 @@ just now	Passwords		たった今
 1 day ago	Passwords		1日前
 {n} days ago	Passwords		{n}日前
 Lock Passwords Vault	Passwords		パスワードボールトをロック
-Immediately lock {vault} vault & zeroize memory	Passwords		{vault}ボールトを即座にロックしてメモリを消去
+Lock {vault} vault and clear secrets from memory	Passwords		{vault}ボールトをロックしてメモリからシークレットを消去
 Vaults are already locked	Passwords		ボールトはすでにロックされています
 Clears all decrypted secrets from memory and locks open vaults.	Passwords		メモリからすべての復号済みシークレットを消去し、開いているボールトをロックします。
 Generate Strong Password (20 chars)	Passwords		強力なパスワードを生成 (20文字)

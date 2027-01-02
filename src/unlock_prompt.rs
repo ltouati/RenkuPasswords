@@ -81,6 +81,8 @@ pub struct UnlockPromptView {
     socket_path: PathBuf,
     state_dir: PathBuf,
     for_app: Option<String>,
+    starting_daemon: bool,
+    submitting: bool,
     vault_unlocked: bool,
     pin_available: bool,
     use_pin_mode: bool,
@@ -95,6 +97,16 @@ impl Drop for UnlockPromptView {
     fn drop(&mut self) {
         self.input.clear();
     }
+}
+
+/// Formats masked password bullets using Unicode scalar character count (never UTF-8 byte length).
+pub(crate) fn masked_secret_bullets(secret: &SecretString, max_chars: Option<usize>) -> String {
+    let count = secret.expose().chars().count();
+    let clamped = match max_chars {
+        Some(limit) => count.min(limit),
+        None => count,
+    };
+    "•".repeat(clamped)
 }
 
 impl UnlockPromptView {
@@ -113,21 +125,50 @@ impl UnlockPromptView {
             .socket_path
             .unwrap_or_else(default_secret_socket_path);
         let state_dir = config.settings_dir.unwrap_or_else(default_state_dir);
-        let mut error_msg = None;
+        let vault_path = config.vault_path;
 
-        if let Err(err) = ensure_persistent_daemon_running(
-            &socket_path,
-            config.vault_path.as_deref(),
-            Some(&state_dir),
-        ) {
-            error_msg = Some(err);
-        }
+        // Avoid blocking Frame 1 (up to 2s) on the UI thread: spawn daemon startup &
+        // initial status check on the background executor and update the view cleanly.
+        let bg_socket = socket_path.clone();
+        let bg_state = state_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let startup = cx
+                .background_executor()
+                .spawn(async move {
+                    let daemon_err = ensure_persistent_daemon_running(
+                        &bg_socket,
+                        vault_path.as_deref(),
+                        Some(&bg_state),
+                    )
+                    .err();
+                    let st = if daemon_err.is_none() {
+                        send_secret_request(&bg_socket, &SecretRequest::Status).ok()
+                    } else {
+                        None
+                    };
+                    let pin_st = quick_pin_status(&bg_state);
+                    (daemon_err, st, pin_st)
+                })
+                .await;
 
-        let st = send_secret_request(&socket_path, &SecretRequest::Status).ok();
-        let vault_unlocked = st.as_ref().is_some_and(|r| r.ok && r.unlocked);
-        let pin_st = quick_pin_status(&state_dir);
-        let pin_available =
-            pin_st.configured || st.as_ref().is_some_and(|r| r.pin_configured);
+            let _ = this.update(cx, |view, cx| {
+                let (daemon_err, st, pin_st) = startup;
+                view.starting_daemon = false;
+                view.error_msg = daemon_err;
+                view.vault_unlocked = st.as_ref().is_some_and(|r| r.ok && r.unlocked);
+                view.pin_available =
+                    pin_st.configured || st.as_ref().is_some_and(|r| r.pin_configured);
+                view.use_pin_mode = view.pin_available;
+                view.remaining_attempts = pin_st.remaining_attempts;
+                if !view.vault_unlocked && view.error_msg.is_none() {
+                    view.caret_blink.reset();
+                } else {
+                    view.caret_blink.disarm();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
 
         Self {
             theme,
@@ -136,12 +177,14 @@ impl UnlockPromptView {
             socket_path,
             state_dir,
             for_app: config.for_app,
-            vault_unlocked,
-            pin_available,
-            use_pin_mode: pin_available,
-            remaining_attempts: pin_st.remaining_attempts,
+            starting_daemon: true,
+            submitting: false,
+            vault_unlocked: false,
+            pin_available: false,
+            use_pin_mode: false,
+            remaining_attempts: 0,
             input: SecretString::default(),
-            error_msg,
+            error_msg: None,
             caret_blink: CaretBlinkState::new(),
             succeeded,
         }
@@ -155,54 +198,11 @@ impl UnlockPromptView {
         self.catalog.tr_fmt(key, pairs)
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
-        self.error_msg = None;
-        if !self.vault_unlocked {
-            if self.input.is_empty() {
-                self.error_msg = Some(self.tr("Master password cannot be empty.").to_string());
-                cx.notify();
-                return;
-            }
-            let req = if self.use_pin_mode && self.pin_available {
-                SecretRequest::UnlockPin {
-                    pin: self.input.clone(),
-                }
-            } else {
-                SecretRequest::Unlock {
-                    password: self.input.clone(),
-                }
-            };
-            match send_secret_request(&self.socket_path, &req) {
-                Ok(resp) if resp.ok && resp.unlocked => {
-                    self.input.clear();
-                    self.vault_unlocked = true;
-                    self.caret_blink.disarm();
-                }
-                Ok(resp) => {
-                    self.input.clear();
-                    let pin_st = quick_pin_status(&self.state_dir);
-                    self.pin_available = pin_st.configured;
-                    self.remaining_attempts = pin_st.remaining_attempts;
-                    if !self.pin_available {
-                        self.use_pin_mode = false;
-                    }
-                    self.error_msg = Some(
-                        resp.error
-                            .unwrap_or_else(|| "Unlock failed.".to_string()),
-                    );
-                    self.caret_blink.reset();
-                    cx.notify();
-                    return;
-                }
-                Err(err) => {
-                    self.error_msg = Some(err);
-                    self.caret_blink.reset();
-                    cx.notify();
-                    return;
-                }
-            }
-        }
+    fn is_busy(&self) -> bool {
+        self.starting_daemon || self.submitting
+    }
 
+    fn finish_approval_and_quit(&mut self, cx: &mut Context<Self>) {
         if let Some(ref app) = self.for_app {
             if !is_valid_app_name(app) {
                 self.error_msg = Some("Invalid application identifier.".to_string());
@@ -222,11 +222,92 @@ impl UnlockPromptView {
         cx.quit();
     }
 
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        self.error_msg = None;
+        if self.vault_unlocked {
+            self.finish_approval_and_quit(cx);
+            return;
+        }
+        if self.input.is_empty() {
+            self.error_msg = Some(self.tr("Master password cannot be empty.").to_string());
+            cx.notify();
+            return;
+        }
+
+        let req = if self.use_pin_mode && self.pin_available {
+            SecretRequest::UnlockPin {
+                pin: self.input.clone(),
+            }
+        } else {
+            SecretRequest::Unlock {
+                password: self.input.clone(),
+            }
+        };
+        self.submitting = true;
+        self.caret_blink.disarm();
+        cx.notify();
+
+        let socket_path = self.socket_path.clone();
+        let state_dir = self.state_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = send_secret_request(&socket_path, &req);
+                    let pin_st = quick_pin_status(&state_dir);
+                    (res, pin_st)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.submitting = false;
+                let (res, pin_st) = outcome;
+                match res {
+                    Ok(resp) if resp.ok && resp.unlocked => {
+                        view.input.clear();
+                        view.vault_unlocked = true;
+                        view.caret_blink.disarm();
+                        view.finish_approval_and_quit(cx);
+                    }
+                    Ok(resp) => {
+                        view.input.clear();
+                        view.pin_available = pin_st.configured;
+                        view.remaining_attempts = pin_st.remaining_attempts;
+                        if !view.pin_available {
+                            view.use_pin_mode = false;
+                        }
+                        view.error_msg = Some(
+                            resp.error
+                                .unwrap_or_else(|| "Unlock failed.".to_string()),
+                        );
+                        view.caret_blink.reset();
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        view.error_msg = Some(err);
+                        view.caret_blink.reset();
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn handle_key_down(&mut self, event: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
+        if key == "escape" {
+            cx.quit();
+            return;
+        }
+        if self.is_busy() {
+            return;
+        }
         match key {
-            "escape" => cx.quit(),
             "enter" | "return" => self.submit(cx),
             "backspace" => {
                 self.input.pop();
@@ -250,12 +331,12 @@ impl UnlockPromptView {
                 {
                     if self.use_pin_mode && self.pin_available {
                         for c in ch.chars().filter(char::is_ascii_digit) {
-                            if self.input.len() < 8 {
+                            if self.input.expose().chars().count() < 8 {
                                 let mut buf = [0u8; 4];
                                 self.input.push_str(c.encode_utf8(&mut buf));
                             }
                         }
-                    } else if self.input.len() < 256 {
+                    } else if self.input.expose().chars().count() < 256 {
                         self.input.push_str(ch);
                     }
                     self.caret_blink.reset();
@@ -285,6 +366,7 @@ impl Render for UnlockPromptView {
         let scale = (self.theme.plain_font_size / 12.0).clamp(1.0, 2.0);
         let s = |v: f32| (v * scale).round();
 
+        let busy = self.is_busy();
         let app_label = self
             .for_app
             .as_deref()
@@ -293,10 +375,14 @@ impl Render for UnlockPromptView {
         let subtitle = if self.for_app.is_some() {
             self.tr_fmt("{app} wants to access your saved secrets.", &[("{app}", app_label)])
         } else {
-            self.tr("Enter your master password to decrypt your KDBX 4 vault.")
+            self.tr("Enter your master password to unlock your vault.")
                 .to_string()
         };
-        let primary_label = if self.vault_unlocked {
+        let primary_label = if self.starting_daemon {
+            self.tr("Starting…").to_string()
+        } else if self.submitting {
+            self.tr("Unlocking…").to_string()
+        } else if self.vault_unlocked {
             self.tr("Always allow").to_string()
         } else if self.for_app.is_some() {
             self.tr("Allow & Unlock").to_string()
@@ -312,8 +398,8 @@ impl Render for UnlockPromptView {
         } else {
             self.tr("Master Password").to_string()
         };
-        let masked = "•".repeat(self.input.len().min(32));
-        let caret_active = !self.vault_unlocked;
+        let masked = masked_secret_bullets(&self.input, Some(32));
+        let caret_active = !self.vault_unlocked && !busy;
         self.caret_blink.ensure(caret_active, cx);
         let caret_visible = caret_active && self.caret_blink.is_visible();
         let caret_h = (s(13.0) * 1.15).round();
@@ -381,7 +467,7 @@ impl Render for UnlockPromptView {
                                                 .text_color(rgb(muted))
                                                 .child(field_label),
                                         )
-                                        .when(self.pin_available, |row| {
+                                        .when(self.pin_available && !busy, |row| {
                                             let toggle_lbl = if self.use_pin_mode {
                                                 self.tr("Use Master Password").to_string()
                                             } else {
@@ -396,6 +482,9 @@ impl Render for UnlockPromptView {
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _ev, _w, cx| {
+                                                            if this.is_busy() {
+                                                                return;
+                                                            }
                                                             this.use_pin_mode = !this.use_pin_mode;
                                                             this.input.clear();
                                                             this.error_msg = None;
@@ -414,7 +503,7 @@ impl Render for UnlockPromptView {
                                         .rounded(px(6.0))
                                         .bg(rgb(card))
                                         .border_1()
-                                        .border_color(rgb(accent))
+                                        .border_color(rgb(if busy { border } else { accent }))
                                         .flex()
                                         .items_center()
                                         .gap(px(1.0))
@@ -476,13 +565,13 @@ impl Render for UnlockPromptView {
                             .h(px(s(28.0)))
                             .px(px(s(14.0)))
                             .rounded(px(6.0))
-                            .bg(rgb(accent))
+                            .bg(rgb(if busy { border } else { accent }))
                             .flex()
                             .items_center()
                             .text_size(px(s(12.0)))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .cursor_pointer()
+                            .text_color(rgb(if busy { muted } else { 0xFFFFFF }))
+                            .when(!busy, |d| d.cursor_pointer())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _w, cx| this.submit(cx)),
@@ -490,5 +579,131 @@ impl Render for UnlockPromptView {
                             .child(primary_label),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{AppContext, Application, Bounds, WindowBounds, WindowOptions, size};
+    use gpui_renku::RenkuPlatform;
+    use renku_passwords_core::fs_util::ensure_private_dir;
+    use renku_passwords_core::secret_store::{SecretStoreBridge, handle_vault_secret_request};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    #[test]
+    fn masked_secret_bullets_counts_utf8_chars_not_bytes() {
+        // "é🔑あ" is 3 Unicode scalar values (2 + 4 + 3 = 9 UTF-8 bytes).
+        let s = SecretString::new("é🔑あ");
+        assert_eq!(s.len(), 9);
+        let bullets = masked_secret_bullets(&s, Some(32));
+        assert_eq!(bullets.chars().count(), 3);
+        assert_eq!(bullets, "•••");
+
+        // Respects max_chars cap cleanly on multibyte input.
+        let long = SecretString::new("é".repeat(40));
+        assert_eq!(masked_secret_bullets(&long, Some(32)).chars().count(), 32);
+    }
+
+    #[test]
+    fn unlock_prompt_boots_asynchronously_without_blocking_frame_one() {
+        let tmp = std::env::temp_dir().join(format!(
+            "renku_pw_unlock_prompt_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        ensure_private_dir(&tmp).unwrap();
+        let sock_path = tmp.join("secrets.sock");
+        let state_dir = tmp.join("state");
+        ensure_private_dir(&state_dir).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let bridge = SecretStoreBridge::start(sock_path.clone()).unwrap();
+        let responder = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                if let Some((req, reply_tx)) = bridge.try_recv() {
+                    let (resp, _) = handle_vault_secret_request(None, "Personal", req);
+                    let _ = reply_tx.send(resp);
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            drop(bridge);
+        });
+
+        let platform = RenkuPlatform::new_headless_software(120);
+        let passed = Rc::new(Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(440.0), px(250.0)), cx);
+            let cfg = UnlockPromptConfig {
+                for_app: Some("RenkuCalendar".to_string()),
+                vault_path: None,
+                settings_dir: Some(state_dir),
+                socket_path: Some(sock_path),
+            };
+            let ok_flag = Rc::new(Cell::new(false));
+            let create_start = Instant::now();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| UnlockPromptView::new(theme, catalog, cfg, ok_flag, window, cx))
+                },
+            );
+            let passed_win = passed_app.clone();
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                assert!(
+                    create_start.elapsed() < Duration::from_millis(500),
+                    "UnlockPromptView::new() must not block UI thread for daemon startup"
+                );
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                // Frame 1 renders cleanly immediately while startup is in progress or settling.
+                let _ = cx.update_window(any_win, |_, window, cx| {
+                    let _ = window.draw(cx);
+                });
+
+                // Wait for background daemon status check to finish.
+                for _ in 0..200 {
+                    let starting = handle
+                        .update(cx, |v, _, _| v.starting_daemon)
+                        .unwrap_or(false);
+                    if !starting {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(5))
+                        .await;
+                }
+                let _ = cx.update_window(any_win, |_, window, cx| {
+                    let _ = window.draw(cx);
+                });
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(!v.starting_daemon);
+                    assert!(!v.vault_unlocked);
+                    assert!(v.error_msg.is_none());
+                    assert!(v.caret_blink.is_timer_armed());
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        stop.store(true, Ordering::Release);
+        responder.join().unwrap();
+        assert!(passed.get());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

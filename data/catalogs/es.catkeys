@@ -60,7 +60,11 @@ Weak Passwords	Passwords		Contraseñas débiles
 Reused Passwords	Passwords		Contraseñas reutilizadas
 Missing 2FA	Passwords		Sin 2FA
 Unlock Passwords	Passwords		Desbloquear Contraseñas
-Enter your master password to decrypt your KDBX 4 vault.	Passwords		Introduzca su contraseña maestra para descifrar su bóveda KDBX 4.
+Enter your master password to unlock your vault.	Passwords		Introduzca su contraseña maestra para desbloquear su bóveda.
+Choose a master password to protect your new vault.	Passwords		Elija una contraseña maestra para proteger su nueva bóveda.
+Unlocking…	Passwords		Desbloqueando…
+Saving…	Passwords		Guardando…
+Starting…	Passwords		Iniciando…
 Master Password	Passwords		Contraseña maestra
 Unlock	Passwords		Desbloquear
 Create Vault	Passwords		Crear bóveda
@@ -80,8 +84,7 @@ Vault saved.	Passwords		Bóveda guardada.
 Generated Ed25519 SSH keypair.	Passwords		Par de claves SSH Ed25519 generado.
 {vault} ({n} vault)	Passwords		{vault} ({n} bóveda)
 {vault} ({n} vaults)	Passwords		{vault} ({n} bóvedas)
-{strength} · {bits} bits entropy	Passwords		{strength} · {bits} bits de entropía
-{label} (otpauth:// or Base32)	Passwords		{label} (otpauth:// o Base32)
+{label} (Secret key or setup link)	Passwords		{label} (Clave secreta o enlace de configuración)
 just now	Passwords		ahora mismo
 {n} min ago	Passwords		hace {n} min
 1 hour ago	Passwords		hace 1 hora
@@ -89,7 +92,7 @@ just now	Passwords		ahora mismo
 1 day ago	Passwords		hace 1 día
 {n} days ago	Passwords		hace {n} días
 Lock Passwords Vault	Passwords		Bloquear bóveda de Contraseñas
-Immediately lock {vault} vault & zeroize memory	Passwords		Bloquear inmediatamente la bóveda {vault} y limpiar memoria
+Lock {vault} vault and clear secrets from memory	Passwords		Bloquear la bóveda {vault} y borrar los secretos de la memoria
 Vaults are already locked	Passwords		Las bóvedas ya están bloqueadas
 Clears all decrypted secrets from memory and locks open vaults.	Passwords		Borra todos los secretos descifrados de la memoria y bloquea las bóvedas abiertas.
 Generate Strong Password (20 chars)	Passwords		Generar contraseña fuerte (20 caract.)

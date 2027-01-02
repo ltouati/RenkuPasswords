@@ -30,7 +30,7 @@ fn emit_items(state_dir: &Path, query: &str, catalog: &Catalog) -> Vec<String> {
     {
         let sub = if state.unlocked {
             catalog.tr_fmt(
-                "Immediately lock {vault} vault & zeroize memory",
+                "Lock {vault} vault and clear secrets from memory",
                 &[("{vault}", &state.active_vault)],
             )
         } else {
